@@ -36,6 +36,8 @@ export function AuthScreen({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [needsConfirmation, setNeedsConfirmation] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [logoFailed, setLogoFailed] = useState(false);
@@ -45,6 +47,7 @@ export function AuthScreen({
       setMode('recovery');
       setPassword('');
       setConfirmPassword('');
+      setNeedsConfirmation(false);
       setErrorMsg('');
       setSuccessMsg('');
     }
@@ -55,8 +58,42 @@ export function AuthScreen({
       onRecoveryConsumed?.();
     }
     setMode(nextMode);
+    setNeedsConfirmation(false);
     setErrorMsg('');
     setSuccessMsg('');
+  };
+
+  const handleResendConfirmation = async () => {
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      setErrorMsg('Enter your email address first.');
+      return;
+    }
+    setResending(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const res = await fetch('/api/auth/resend-confirmation', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'AssetVault',
+        },
+        body: JSON.stringify({ email: trimmedEmail }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Unable to resend confirmation email.');
+        return;
+      }
+      setNeedsConfirmation(false);
+      setSuccessMsg(data.message || 'Confirmation email sent! Check your inbox.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to resend email.');
+    } finally {
+      setResending(false);
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -224,9 +261,11 @@ export function AuthScreen({
 
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
+          setNeedsConfirmation(data.code === 'EMAIL_NOT_CONFIRMED');
           setErrorMsg(data.error || 'Incorrect email or password.');
           return;
         }
+        setNeedsConfirmation(false);
 
         if (data.user) {
           onAuthenticated(data.user as AuthUser, String(data.token || ''));
@@ -384,10 +423,22 @@ export function AuthScreen({
               {errorMsg && (
                 <div
                   role="alert"
-                  className="mb-3 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                  className="mb-3 space-y-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
                 >
-                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
-                  <span>{errorMsg}</span>
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+                    <span>{errorMsg}</span>
+                  </div>
+                  {needsConfirmation && (
+                    <button
+                      type="button"
+                      onClick={handleResendConfirmation}
+                      disabled={resending}
+                      className="inline-flex min-h-[32px] items-center rounded-lg border border-red-300 bg-white px-2.5 text-[11px] font-semibold text-red-700 hover:bg-red-100 disabled:opacity-60"
+                    >
+                      {resending ? 'Sending confirmation...' : 'Resend confirmation email'}
+                    </button>
+                  )}
                 </div>
               )}
 

@@ -134,8 +134,8 @@ export async function streamLargeFileUpload(params: {
     });
   };
 
-  // Run 3 parallel chunk workers for rapid multi-GB uploads
-  const concurrency = Math.min(3, jobs.length);
+  // Run 4 parallel chunk workers for rapid multi-GB uploads
+  const concurrency = Math.min(4, jobs.length);
   const runWorker = async () => {
     while (true) {
       if (cancelled) throw new UploadCancelledError();

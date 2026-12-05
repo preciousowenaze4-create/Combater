@@ -34,6 +34,7 @@ export interface RuntimeConfig {
   maxFileSizeBytes: number;
   chunkSizeBytes: number;
   storageBackend: 'disk';
+  isServerless?: boolean;
 }
 
 export type UploadStatus =

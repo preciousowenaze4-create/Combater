@@ -8,6 +8,28 @@ export interface RecoveryTokens {
   refreshToken: string;
 }
 
+const TOKEN_STORAGE_KEY = 'av_auth_token';
+
+function readStoredToken(): string {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredToken(token: string): void {
+  try {
+    if (token) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 function extractRecoveryTokens(): RecoveryTokens | null {
   if (typeof window === 'undefined') return null;
   const hashStr = window.location.hash.startsWith('#')
@@ -33,15 +55,16 @@ function extractRecoveryTokens(): RecoveryTokens | null {
 export default function App() {
   const [initializing, setInitializing] = useState(true);
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [authToken, setAuthToken] = useState<string>('');
+  const [authToken, setAuthToken] = useState<string>(() => readStoredToken());
   const [recoveryTokens, setRecoveryTokens] = useState<RecoveryTokens | null>(() =>
     extractRecoveryTokens()
   );
   const [config, setConfig] = useState<RuntimeConfig>({
     supabaseConfigured: false,
     maxFileSizeBytes: 6 * 1024 * 1024 * 1024,
-    chunkSizeBytes: 3 * 1024 * 1024,
+    chunkSizeBytes: 8 * 1024 * 1024,
     storageBackend: 'disk',
+    isServerless: false,
   });
 
   useEffect(() => {
@@ -54,10 +77,16 @@ export default function App() {
     }
 
     async function bootstrap() {
+      const savedToken = readStoredToken();
+      const meHeaders: Record<string, string> = {};
+      if (savedToken) {
+        meHeaders.Authorization = `Bearer ${savedToken}`;
+      }
+
       try {
         const [configRes, meRes] = await Promise.all([
           fetch('/api/config', { credentials: 'include' }),
-          fetch('/api/auth/me', { credentials: 'include' }),
+          fetch('/api/auth/me', { credentials: 'include', headers: meHeaders }),
         ]);
 
         if (active && configRes.ok) {
@@ -69,7 +98,14 @@ export default function App() {
           const meData = (await meRes.json()) as { user: AuthUser | null };
           if (meData.user) {
             setUser(meData.user);
+            if (savedToken) setAuthToken(savedToken);
+          } else {
+            writeStoredToken('');
+            setAuthToken('');
           }
+        } else if (active && meRes.status === 401) {
+          writeStoredToken('');
+          setAuthToken('');
         }
       } catch {
         // Ignore transient startup check errors
@@ -103,6 +139,7 @@ export default function App() {
       authToken={authToken}
       config={config}
       onLoggedOut={() => {
+        writeStoredToken('');
         setUser(null);
         setAuthToken('');
       }}
@@ -113,8 +150,11 @@ export default function App() {
       onRecoveryConsumed={() => setRecoveryTokens(null)}
       onAuthenticated={(authedUser, token) => {
         setRecoveryTokens(null);
+        if (token) {
+          writeStoredToken(token);
+          setAuthToken(token);
+        }
         setUser(authedUser);
-        setAuthToken(token);
       }}
     />
   );

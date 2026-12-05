@@ -420,8 +420,10 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
           )
         );
 
-        await Promise.all([fetchBuckets(), fetchFiles(), fetchAllLinks()]);
         setSelectedFile(uploadedRecord);
+        setFiles((prev) => [uploadedRecord, ...prev.filter((item) => item.id !== uploadedRecord.id)]);
+        fetchBuckets().catch(() => undefined);
+        fetchFiles().catch(() => undefined);
       } catch (err) {
         if (err instanceof UploadCancelledError) {
           setUploadTasks((prev) =>
@@ -752,6 +754,12 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                 <span>Create Storage</span>
               </button>
             </div>
+
+            {config.isServerless && (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-900">
+                Running on Vercel serverless: Vercel uses temporary <span className="font-mono">/tmp</span> disk per container, so uploaded files can expire across serverless restarts. For permanent 6 GB file hosting and 24/7 links, deploy on a persistent Node host (Railway, Render, Fly.io, or VPS).
+              </div>
+            )}
 
             {bucketsLoading ? (
               <div className="space-y-2.5">

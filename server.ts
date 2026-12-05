@@ -13,8 +13,8 @@ import { createClient } from '@supabase/supabase-js';
 const PORT = Number(process.env.PORT || 3000);
 const IS_VERCEL = Boolean(process.env.VERCEL);
 const MAX_FILE_SIZE_BYTES = 6 * 1024 * 1024 * 1024; // 6 GB per file
-const CHUNK_SIZE_BYTES = 3 * 1024 * 1024; // 3 MB per chunk (fast parallel streaming & Vercel compatible)
-const MAX_CHUNK_PAYLOAD_BYTES = 6 * 1024 * 1024;
+const CHUNK_SIZE_BYTES = IS_VERCEL ? Math.floor(3.5 * 1024 * 1024) : 8 * 1024 * 1024;
+const MAX_CHUNK_PAYLOAD_BYTES = IS_VERCEL ? 4.4 * 1024 * 1024 : 16 * 1024 * 1024;
 const SESSION_COOKIE_NAME = 'av_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
@@ -55,6 +55,10 @@ function resolveSupabaseCredentials(): { url: string; anonKey: string } {
     process.env.SUPABASE_ANON_KEY ||
       process.env.VITE_SUPABASE_ANON_KEY ||
       process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
       ''
   );
 
@@ -75,6 +79,10 @@ function resolveSupabaseCredentials(): { url: string; anonKey: string } {
 }
 
 const { url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY } = resolveSupabaseCredentials();
+const TOKEN_SIGNING_SECRET = crypto
+  .createHash('sha256')
+  .update(`assetvault:${SUPABASE_URL}:${SUPABASE_ANON_KEY}:${process.env.SESSION_SECRET || 'av-stateless-v1'}`)
+  .digest();
 
 const STORAGE_ROOT = IS_VERCEL
   ? path.join('/tmp', 'assetvault-storage')
@@ -272,14 +280,73 @@ function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-function createServerSession(userId: string): string {
-  const rawToken = crypto.randomBytes(32).toString('hex');
-  const tokenHash = hashSessionToken(rawToken);
-  const expiresAt = Date.now() + SESSION_TTL_MS;
-  db.prepare(
-    'INSERT INTO app_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
-  ).run(tokenHash, userId, expiresAt, new Date().toISOString());
-  return rawToken;
+function signStatelessToken(user: AuthenticatedUser): string {
+  const payload = {
+    sub: user.id,
+    email: user.email,
+    displayName: user.displayName,
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', TOKEN_SIGNING_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+  return `av1.${encodedPayload}.${sig}`;
+}
+
+function verifyStatelessToken(token: string): AuthenticatedUser | null {
+  if (!token.startsWith('av1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  const encodedPayload = parts[1];
+  const providedSig = parts[2];
+  if (!encodedPayload || !providedSig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', TOKEN_SIGNING_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+
+  const bufA = Buffer.from(providedSig, 'utf8');
+  const bufB = Buffer.from(expectedSig, 'utf8');
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    return null;
+  }
+
+  try {
+    const decoded = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as {
+      sub?: string;
+      email?: string;
+      displayName?: string;
+      exp?: number;
+    };
+    if (!decoded.sub || !decoded.email || !decoded.exp || decoded.exp <= Date.now()) {
+      return null;
+    }
+    return {
+      id: decoded.sub,
+      email: decoded.email,
+      displayName: decoded.displayName || decoded.email.split('@')[0] || 'User',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function createServerSession(user: AuthenticatedUser): string {
+  const signedToken = signStatelessToken(user);
+  try {
+    const tokenHash = hashSessionToken(signedToken);
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+    db.prepare(
+      'INSERT OR REPLACE INTO app_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+    ).run(tokenHash, user.id, expiresAt, new Date().toISOString());
+  } catch {
+    // Ignore local SQLite write errors in ephemeral serverless environments
+  }
+  return signedToken;
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -517,72 +584,69 @@ function verifyMutationOrigin(req: Request): boolean {
   return false;
 }
 
-async function resolveRequestUser(req: Request): Promise<AuthenticatedUser | null> {
-  const cookies = parseCookies(req.headers.cookie);
-  const cookieToken = cookies[SESSION_COOKIE_NAME];
-  if (cookieToken) {
-    const tokenHash = hashSessionToken(cookieToken);
-    const sessionRow = db
-      .prepare('SELECT user_id, expires_at FROM app_sessions WHERE token_hash = ?')
-      .get(tokenHash) as unknown as { user_id: string; expires_at: number } | undefined;
+async function resolveTokenToUser(token: string): Promise<AuthenticatedUser | null> {
+  if (!token) return null;
 
-    if (sessionRow && sessionRow.expires_at > Date.now()) {
-      const userRow = db
-        .prepare('SELECT id, email, display_name FROM app_users WHERE id = ?')
-        .get(sessionRow.user_id) as unknown as DbUserRow | undefined;
+  const statelessUser = verifyStatelessToken(token);
+  if (statelessUser) {
+    return statelessUser;
+  }
 
-      if (userRow) {
-        return {
-          id: userRow.id,
-          email: userRow.email,
-          displayName: userRow.display_name,
-        };
-      }
+  const tokenHash = hashSessionToken(token);
+  const sessionRow = db
+    .prepare('SELECT user_id, expires_at FROM app_sessions WHERE token_hash = ?')
+    .get(tokenHash) as unknown as { user_id: string; expires_at: number } | undefined;
+
+  if (sessionRow && sessionRow.expires_at > Date.now()) {
+    const userRow = db
+      .prepare('SELECT id, email, display_name FROM app_users WHERE id = ?')
+      .get(sessionRow.user_id) as unknown as DbUserRow | undefined;
+
+    if (userRow) {
+      return {
+        id: userRow.id,
+        email: userRow.email,
+        displayName: userRow.display_name,
+      };
     }
   }
 
+  if (supabaseAuthClient) {
+    try {
+      const { data } = await supabaseAuthClient.auth.getUser(token);
+      if (data?.user) {
+        const displayName =
+          (data.user.user_metadata?.display_name as string | undefined)?.trim() ||
+          (data.user.user_metadata?.full_name as string | undefined)?.trim() ||
+          data.user.email?.split('@')[0] ||
+          'User';
+        return {
+          id: data.user.id,
+          email: data.user.email || '',
+          displayName,
+        };
+      }
+    } catch {
+      // Ignore invalid Supabase token
+    }
+  }
+
+  return null;
+}
+
+async function resolveRequestUser(req: Request): Promise<AuthenticatedUser | null> {
   const authHeader = req.headers.authorization || '';
   if (authHeader.startsWith('Bearer ')) {
     const bearer = authHeader.slice(7).trim();
-    if (bearer) {
-      const tokenHash = hashSessionToken(bearer);
-      const sessionRow = db
-        .prepare('SELECT user_id, expires_at FROM app_sessions WHERE token_hash = ?')
-        .get(tokenHash) as unknown as { user_id: string; expires_at: number } | undefined;
+    const fromBearer = await resolveTokenToUser(bearer);
+    if (fromBearer) return fromBearer;
+  }
 
-      if (sessionRow && sessionRow.expires_at > Date.now()) {
-        const userRow = db
-          .prepare('SELECT id, email, display_name FROM app_users WHERE id = ?')
-          .get(sessionRow.user_id) as unknown as DbUserRow | undefined;
-        if (userRow) {
-          return {
-            id: userRow.id,
-            email: userRow.email,
-            displayName: userRow.display_name,
-          };
-        }
-      }
-
-      if (supabaseAuthClient) {
-        try {
-          const { data } = await supabaseAuthClient.auth.getUser(bearer);
-          if (data?.user) {
-            const displayName =
-              (data.user.user_metadata?.display_name as string | undefined)?.trim() ||
-              (data.user.user_metadata?.full_name as string | undefined)?.trim() ||
-              data.user.email?.split('@')[0] ||
-              'User';
-            return {
-              id: data.user.id,
-              email: data.user.email || '',
-              displayName,
-            };
-          }
-        } catch {
-          // Ignore invalid Supabase token
-        }
-      }
-    }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    const fromCookie = await resolveTokenToUser(cookieToken);
+    if (fromCookie) return fromCookie;
   }
 
   return null;
@@ -632,6 +696,7 @@ export async function createApp(): Promise<Express> {
       maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
       chunkSizeBytes: CHUNK_SIZE_BYTES,
       storageBackend: 'disk',
+      isServerless: IS_VERCEL,
     });
   });
 
@@ -685,42 +750,73 @@ export async function createApp(): Promise<Express> {
       }
 
       let userId: string = crypto.randomUUID();
+      let emailConfirmationPending = false;
 
       if (supabaseAuthClient) {
-        try {
-          const { data } = await supabaseAuthClient.auth.signUp({
-            email,
-            password,
-            options: {
-              data: { display_name: fullName },
-            },
-          });
-          if (data?.user?.id) {
-            userId = data.user.id;
+        const { data, error } = await supabaseAuthClient.auth.signUp({
+          email,
+          password,
+          options: {
+            data: { display_name: fullName },
+            emailRedirectTo: getPublicBaseUrl(req),
+          },
+        });
+
+        if (error) {
+          const msg = error.message || 'Unable to register account with Supabase.';
+          if (/already registered|already exists/i.test(msg)) {
+            res.status(409).json({
+              error: 'An account with this email already exists. Switch to Sign In to log in.',
+            });
+            return;
           }
-        } catch (supaErr) {
-          console.warn('Supabase signup fallback:', supaErr);
+          if (/rate limit/i.test(msg)) {
+            res.status(429).json({
+              error:
+                'Supabase free-tier email limit reached (only a few confirmation emails per hour). Wait a few minutes, or disable Confirm Email / add custom SMTP in Supabase Auth settings.',
+            });
+            return;
+          }
+          res.status(400).json({ error: msg });
+          return;
+        }
+
+        if (data?.user) {
+          if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+            res.status(409).json({
+              error: 'An account with this email already exists. Switch to Sign In or reset your password.',
+            });
+            return;
+          }
+          userId = data.user.id;
+          emailConfirmationPending = !data.session;
         }
       }
 
       const passwordHash = hashPassword(password);
       const createdAt = new Date().toISOString();
 
-      db.prepare(
-        `INSERT INTO app_users (id, email, display_name, password_hash, created_at)
-         VALUES (?, ?, ?, ?, ?)`
-      ).run(userId, email, fullName, passwordHash, createdAt);
+      try {
+        db.prepare(
+          `INSERT OR REPLACE INTO app_users (id, email, display_name, password_hash, created_at)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(userId, email, fullName, passwordHash, createdAt);
+      } catch {
+        // Best-effort local cache
+      }
 
-      const sessionToken = createServerSession(userId);
+      const authedUser: AuthenticatedUser = {
+        id: userId,
+        email,
+        displayName: fullName,
+      };
+      const sessionToken = createServerSession(authedUser);
       setSessionCookie(req, res, sessionToken);
 
       res.status(201).json({
-        user: {
-          id: userId,
-          email,
-          displayName: fullName,
-        },
+        user: authedUser,
         token: sessionToken,
+        emailConfirmationPending,
       });
     } catch (err) {
       console.error('Signup error:', err);
@@ -744,56 +840,73 @@ export async function createApp(): Promise<Express> {
       }
 
       let matchedUser: AuthenticatedUser | null = null;
+      let supabaseErrorMsg = '';
+      let emailNotConfirmed = false;
 
-      const localUser = db
-        .prepare('SELECT * FROM app_users WHERE email = ?')
-        .get(email) as unknown as DbUserRow | undefined;
+      if (supabaseAuthClient) {
+        const { data, error } = await supabaseAuthClient.auth.signInWithPassword({ email, password });
+        if (data?.user) {
+          const displayName =
+            (data.user.user_metadata?.display_name as string | undefined)?.trim() ||
+            (data.user.user_metadata?.full_name as string | undefined)?.trim() ||
+            email.split('@')[0] ||
+            'User';
 
-      if (localUser && verifyPassword(password, localUser.password_hash)) {
-        matchedUser = {
-          id: localUser.id,
-          email: localUser.email,
-          displayName: localUser.display_name,
-        };
-      }
-
-      if (!matchedUser && supabaseAuthClient) {
-        try {
-          const { data } = await supabaseAuthClient.auth.signInWithPassword({ email, password });
-          if (data?.user) {
-            const displayName =
-              (data.user.user_metadata?.display_name as string | undefined)?.trim() ||
-              (data.user.user_metadata?.full_name as string | undefined)?.trim() ||
-              email.split('@')[0] ||
-              'User';
-
-            const newHash = hashPassword(password);
-            if (!localUser) {
-              db.prepare(
-                `INSERT INTO app_users (id, email, display_name, password_hash, created_at)
-                 VALUES (?, ?, ?, ?, ?)`
-              ).run(data.user.id, email, displayName, newHash, new Date().toISOString());
-            } else {
-              db.prepare('UPDATE app_users SET password_hash = ? WHERE id = ?').run(newHash, localUser.id);
-            }
-
-            matchedUser = {
-              id: localUser?.id || data.user.id,
-              email,
-              displayName,
-            };
+          const newHash = hashPassword(password);
+          try {
+            db.prepare(
+              `INSERT OR REPLACE INTO app_users (id, email, display_name, password_hash, created_at)
+               VALUES (?, ?, ?, ?, ?)`
+            ).run(data.user.id, email, displayName, newHash, new Date().toISOString());
+          } catch {
+            // Best-effort local cache
           }
-        } catch {
-          // Invalid credentials
+
+          matchedUser = {
+            id: data.user.id,
+            email,
+            displayName,
+          };
+        } else if (error) {
+          supabaseErrorMsg = error.message || '';
+          if (/email not confirmed/i.test(supabaseErrorMsg)) {
+            emailNotConfirmed = true;
+          }
         }
       }
 
       if (!matchedUser) {
+        const localUser = db
+          .prepare('SELECT * FROM app_users WHERE email = ?')
+          .get(email) as unknown as DbUserRow | undefined;
+
+        if (localUser && verifyPassword(password, localUser.password_hash)) {
+          matchedUser = {
+            id: localUser.id,
+            email: localUser.email,
+            displayName: localUser.display_name,
+          };
+        }
+      }
+
+      if (!matchedUser) {
+        if (emailNotConfirmed) {
+          res.status(403).json({
+            error:
+              'Your email has not been confirmed yet. Open the confirmation email from Supabase, or tap Resend Confirmation below.',
+            code: 'EMAIL_NOT_CONFIRMED',
+          });
+          return;
+        }
+        if (supabaseErrorMsg && !/invalid login credentials/i.test(supabaseErrorMsg)) {
+          res.status(401).json({ error: supabaseErrorMsg });
+          return;
+        }
         res.status(401).json({ error: 'Incorrect email or password.' });
         return;
       }
 
-      const sessionToken = createServerSession(matchedUser.id);
+      const sessionToken = createServerSession(matchedUser);
       setSessionCookie(req, res, sessionToken);
 
       res.json({
@@ -803,6 +916,37 @@ export async function createApp(): Promise<Express> {
     } catch (err) {
       console.error('Login error:', err);
       res.status(500).json({ error: 'Unable to sign in right now.' });
+    }
+  });
+
+  app.post('/api/auth/resend-confirmation', async (req: Request, res: Response) => {
+    if (!verifyMutationOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+      if (!supabaseAuthClient) {
+        res.status(400).json({ error: 'Supabase credentials are not configured.' });
+        return;
+      }
+      const { error } = await supabaseAuthClient.auth.resend({
+        type: 'signup',
+        email,
+        options: { emailRedirectTo: getPublicBaseUrl(req) },
+      });
+      if (error) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      res.json({ message: 'Confirmation email sent! Check your inbox and spam folder.' });
+    } catch (err) {
+      console.error('Resend confirmation error:', err);
+      res.status(500).json({ error: 'Unable to resend confirmation email.' });
     }
   });
 
@@ -920,11 +1064,12 @@ export async function createApp(): Promise<Express> {
         ).run(userId, email, displayName, newHash, new Date().toISOString());
       }
 
-      const sessionToken = createServerSession(userId);
+      const authedUser: AuthenticatedUser = { id: userId, email, displayName };
+      const sessionToken = createServerSession(authedUser);
       setSessionCookie(req, res, sessionToken);
 
       res.json({
-        user: { id: userId, email, displayName },
+        user: authedUser,
         token: sessionToken,
       });
     } catch (err) {
@@ -1666,9 +1811,16 @@ export async function createApp(): Promise<Express> {
       }
 
       const fileSize = stats.size;
+      const etag = `"${fileSize}-${Math.floor(stats.mtimeMs)}"`;
       res.setHeader('Content-Type', mimeType);
       res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+      if (req.headers['if-none-match'] === etag) {
+        res.status(304).end();
+        return;
+      }
 
       const rangeHeader = req.headers.range;
       if (rangeHeader && fileSize > 0) {
@@ -1695,7 +1847,7 @@ export async function createApp(): Promise<Express> {
           return;
         }
 
-        const rangeStream = fs.createReadStream(diskPath, { start, end, highWaterMark: 256 * 1024 });
+        const rangeStream = fs.createReadStream(diskPath, { start, end, highWaterMark: 1024 * 1024 });
         rangeStream.on('error', () => {
           if (!res.headersSent) res.status(500).end();
           else res.destroy();
@@ -1710,7 +1862,7 @@ export async function createApp(): Promise<Express> {
         return;
       }
 
-      const fullStream = fs.createReadStream(diskPath, { highWaterMark: 256 * 1024 });
+      const fullStream = fs.createReadStream(diskPath, { highWaterMark: 1024 * 1024 });
       fullStream.on('error', () => {
         if (!res.headersSent) res.status(500).end();
         else res.destroy();
