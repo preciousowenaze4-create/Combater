@@ -1,0 +1,1587 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Express, Request, Response, NextFunction } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { DatabaseSync } from 'node:sqlite';
+import { createClient } from '@supabase/supabase-js';
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const MAX_FILE_SIZE_BYTES = 6 * 1024 * 1024 * 1024; // 6 GB per file
+const CHUNK_SIZE_BYTES = 3 * 1024 * 1024; // 3 MB per chunk (fast parallel streaming & Vercel compatible)
+const MAX_CHUNK_PAYLOAD_BYTES = 6 * 1024 * 1024;
+const SESSION_COOKIE_NAME = 'av_session';
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+function stripQuotesAndSpace(val: string): string {
+  return val.trim().replace(/^['"]+|['"]+$/g, '').trim();
+}
+
+function normalizeSupabaseUrl(raw: string): string {
+  const cleaned = stripQuotesAndSpace(raw);
+  if (!cleaned) return '';
+
+  const dashboardMatch = cleaned.match(/supabase\.com\/(?:dashboard\/)?project\/([a-z0-9]{10,40})/i);
+  if (dashboardMatch) {
+    return `https://${dashboardMatch[1].toLowerCase()}.supabase.co`;
+  }
+
+  if (/^[a-z0-9]{15,32}$/i.test(cleaned)) {
+    return `https://${cleaned.toLowerCase()}.supabase.co`;
+  }
+
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  try {
+    const parsed = new URL(withScheme);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return '';
+  }
+}
+
+function resolveSupabaseCredentials(): { url: string; anonKey: string } {
+  let rawUrl = stripQuotesAndSpace(
+    process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      ''
+  );
+  let rawKey = stripQuotesAndSpace(
+    process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      ''
+  );
+
+  const urlLooksLikeKey =
+    rawUrl.startsWith('eyJ') || rawUrl.startsWith('sb_publishable_') || rawUrl.startsWith('sb_secret_');
+  const keyLooksLikeUrl =
+    rawKey.startsWith('http://') || rawKey.startsWith('https://') || rawKey.includes('supabase.');
+  if (urlLooksLikeKey && keyLooksLikeUrl) {
+    const temp = rawUrl;
+    rawUrl = rawKey;
+    rawKey = temp;
+  }
+
+  return {
+    url: normalizeSupabaseUrl(rawUrl),
+    anonKey: rawKey,
+  };
+}
+
+const { url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY } = resolveSupabaseCredentials();
+
+const STORAGE_ROOT = IS_VERCEL
+  ? path.join('/tmp', 'assetvault-storage')
+  : path.resolve(process.cwd(), 'storage');
+const UPLOADS_DIR = path.resolve(STORAGE_ROOT, 'uploads');
+const TEMP_DIR = path.resolve(STORAGE_ROOT, '.tmp');
+const DB_PATH = path.resolve(STORAGE_ROOT, 'assetvault.db');
+
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(TEMP_DIR, { recursive: true });
+
+const db = new DatabaseSync(DB_PATH);
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA foreign_keys = ON;
+
+  CREATE TABLE IF NOT EXISTS app_users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS app_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS user_buckets (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, slug)
+  );
+
+  CREATE TABLE IF NOT EXISTS user_files (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    bucket_id TEXT NOT NULL DEFAULT '',
+    file_name TEXT NOT NULL,
+    folder_path TEXT NOT NULL DEFAULT '',
+    storage_key TEXT NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    is_folder INTEGER NOT NULL DEFAULT 0,
+    public_url TEXT NOT NULL DEFAULT '',
+    storage_backend TEXT NOT NULL DEFAULT 'disk',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_buckets_owner
+    ON user_buckets (user_id, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_user_files_owner_folder
+    ON user_files (user_id, folder_path, is_folder DESC, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_user_files_storage_key
+    ON user_files (storage_key);
+`);
+
+try {
+  db.exec(`ALTER TABLE user_files ADD COLUMN bucket_id TEXT NOT NULL DEFAULT ''`);
+} catch {
+  // Column already exists
+}
+db.exec(
+  `CREATE INDEX IF NOT EXISTS idx_user_files_bucket ON user_files (user_id, bucket_id, folder_path, is_folder DESC, created_at DESC)`
+);
+
+const isSupabaseConfigured =
+  (SUPABASE_URL.startsWith('https://') || SUPABASE_URL.startsWith('http://')) &&
+  Boolean(SUPABASE_ANON_KEY);
+
+const supabaseAuthClient = isSupabaseConfigured
+  ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    })
+  : null;
+
+interface AuthenticatedUser {
+  id: string;
+  email: string;
+  displayName: string;
+}
+
+interface AuthedRequest extends Request {
+  user?: AuthenticatedUser;
+}
+
+interface DbUserRow {
+  id: string;
+  email: string;
+  display_name: string;
+  password_hash: string;
+  created_at: string;
+}
+
+interface DbBucketRow {
+  id: string;
+  user_id: string;
+  name: string;
+  slug: string;
+  created_at: string;
+}
+
+interface DbFileRow {
+  id: string;
+  user_id: string;
+  bucket_id: string;
+  file_name: string;
+  folder_path: string;
+  storage_key: string;
+  mime_type: string;
+  size_bytes: number;
+  is_folder: number;
+  public_url: string;
+  storage_backend: string;
+  created_at: string;
+}
+
+interface UploadSession {
+  uploadId: string;
+  userId: string;
+  bucketId: string;
+  bucketSlug: string;
+  fileName: string;
+  folderPath: string;
+  storageKey: string;
+  mimeType: string;
+  fileSize: number;
+  partBytes: Map<number, number>;
+  tempFilePath: string;
+  lastActivityAt: number;
+}
+
+const activeUploads = new Map<string, UploadSession>();
+
+if (!IS_VERCEL) {
+  setInterval(async () => {
+    const now = Date.now();
+    const maxIdleMs = 6 * 60 * 60 * 1000;
+    for (const [uploadId, session] of activeUploads.entries()) {
+      if (now - session.lastActivityAt > maxIdleMs) {
+        activeUploads.delete(uploadId);
+        await fs.promises.unlink(session.tempFilePath).catch(() => undefined);
+      }
+    }
+    db.prepare('DELETE FROM app_sessions WHERE expires_at < ?').run(now);
+  }, 15 * 60 * 1000).unref();
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const [salt, keyHex] = storedHash.split(':');
+  if (!salt || !keyHex) return false;
+  const keyBuffer = Buffer.from(keyHex, 'hex');
+  const derived = crypto.scryptSync(password, salt, 64);
+  if (keyBuffer.length !== derived.length) return false;
+  return crypto.timingSafeEqual(keyBuffer, derived);
+}
+
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function createServerSession(userId: string): string {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashSessionToken(rawToken);
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  db.prepare(
+    'INSERT INTO app_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+  ).run(tokenHash, userId, expiresAt, new Date().toISOString());
+  return rawToken;
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+  return req.secure || forwardedProto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'Max-Age=0', 'HttpOnly'];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function sanitizeFileName(rawName: string): string {
+  const base = path.basename(rawName || 'file').replace(/[\0<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  const cleaned = base.replace(/^\.+/, '').slice(0, 200);
+  return cleaned || 'asset.bin';
+}
+
+function sanitizeBucketSlug(rawName: string): string {
+  const slug = rawName
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+  return slug || `storage-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function sanitizeFolderPath(rawFolder: string): string {
+  if (!rawFolder) return '';
+  return rawFolder
+    .split('/')
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..')
+    .map((seg) => seg.replace(/[\0<>:"\\|?*\x00-\x1f]/g, '_').slice(0, 80))
+    .filter((seg) => seg.length > 0)
+    .join('/');
+}
+
+function resolveSafeDiskPath(baseDir: string, ...segments: string[]): string {
+  const joined = path.resolve(baseDir, ...segments);
+  const normalizedBase = baseDir.endsWith(path.sep) ? baseDir : baseDir + path.sep;
+  if (joined !== baseDir && !joined.startsWith(normalizedBase)) {
+    throw new Error('Path traversal rejected');
+  }
+  return joined;
+}
+
+function inferMimeType(fileName: string, clientMime?: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  const mimeMap: Record<string, string> = {
+    '.glb': 'model/gltf-binary',
+    '.gltf': 'model/gltf+json',
+    '.fbx': 'application/octet-stream',
+    '.obj': 'text/plain; charset=utf-8',
+    '.usdz': 'model/vnd.usdz+zip',
+    '.stl': 'model/stl',
+    '.dae': 'model/vnd.collada+xml',
+    '.ply': 'application/octet-stream',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.ogg': 'audio/ogg',
+    '.flac': 'audio/flac',
+    '.m4a': 'audio/mp4',
+    '.aac': 'audio/aac',
+    '.mp4': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.zip': 'application/zip',
+    '.gz': 'application/gzip',
+    '.tar': 'application/x-tar',
+    '.7z': 'application/x-7z-compressed',
+    '.rar': 'application/vnd.rar',
+    '.wasm': 'application/wasm',
+    '.json': 'application/json; charset=utf-8',
+    '.txt': 'text/plain; charset=utf-8',
+    '.csv': 'text/csv; charset=utf-8',
+    '.pdf': 'application/pdf',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.hdr': 'application/octet-stream',
+    '.exr': 'application/octet-stream',
+    '.ktx2': 'image/ktx2',
+    '.bin': 'application/octet-stream',
+  };
+  if (mimeMap[ext]) return mimeMap[ext];
+  if (clientMime && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(clientMime)) {
+    return clientMime;
+  }
+  return 'application/octet-stream';
+}
+
+function getPublicBaseUrl(req: Request): string {
+  const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+  const proto = forwardedProto || req.protocol || 'http';
+  const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
+  const host = forwardedHost || req.get('host');
+  if (host) {
+    return `${proto}://${host}`;
+  }
+  const appUrl = (process.env.APP_URL || '').trim();
+  if (appUrl.startsWith('http://') || appUrl.startsWith('https://')) {
+    return appUrl.replace(/\/+$/, '');
+  }
+  return `http://localhost:${PORT}`;
+}
+
+function buildPublicFileUrl(req: Request, storageKey: string): string {
+  const base = getPublicBaseUrl(req);
+  const encodedPath = storageKey
+    .split('/')
+    .map((part) => encodeURIComponent(part))
+    .join('/');
+  return `${base}/files/${encodedPath}`;
+}
+
+function serializeFileRow(req: Request, row: DbFileRow) {
+  const isFolder = Boolean(row.is_folder);
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    bucket_id: row.bucket_id || '',
+    file_name: row.file_name,
+    folder_path: row.folder_path,
+    storage_key: row.storage_key,
+    mime_type: row.mime_type,
+    size_bytes: Number(row.size_bytes),
+    is_folder: isFolder,
+    public_url: isFolder ? '' : buildPublicFileUrl(req, row.storage_key),
+    storage_backend: 'disk' as const,
+    created_at: row.created_at,
+  };
+}
+
+function verifyMutationOrigin(req: Request): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
+  if (req.headers.authorization?.startsWith('Bearer ')) return true;
+  if (req.headers['x-requested-with'] === 'AssetVault') return true;
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.get('host');
+  if (origin && host) {
+    try {
+      return new URL(origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function resolveRequestUser(req: Request): Promise<AuthenticatedUser | null> {
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    const tokenHash = hashSessionToken(cookieToken);
+    const sessionRow = db
+      .prepare('SELECT user_id, expires_at FROM app_sessions WHERE token_hash = ?')
+      .get(tokenHash) as unknown as { user_id: string; expires_at: number } | undefined;
+
+    if (sessionRow && sessionRow.expires_at > Date.now()) {
+      const userRow = db
+        .prepare('SELECT id, email, display_name FROM app_users WHERE id = ?')
+        .get(sessionRow.user_id) as unknown as DbUserRow | undefined;
+
+      if (userRow) {
+        return {
+          id: userRow.id,
+          email: userRow.email,
+          displayName: userRow.display_name,
+        };
+      }
+    }
+  }
+
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) {
+      const tokenHash = hashSessionToken(bearer);
+      const sessionRow = db
+        .prepare('SELECT user_id, expires_at FROM app_sessions WHERE token_hash = ?')
+        .get(tokenHash) as unknown as { user_id: string; expires_at: number } | undefined;
+
+      if (sessionRow && sessionRow.expires_at > Date.now()) {
+        const userRow = db
+          .prepare('SELECT id, email, display_name FROM app_users WHERE id = ?')
+          .get(sessionRow.user_id) as unknown as DbUserRow | undefined;
+        if (userRow) {
+          return {
+            id: userRow.id,
+            email: userRow.email,
+            displayName: userRow.display_name,
+          };
+        }
+      }
+
+      if (supabaseAuthClient) {
+        try {
+          const { data } = await supabaseAuthClient.auth.getUser(bearer);
+          if (data?.user) {
+            const displayName =
+              (data.user.user_metadata?.display_name as string | undefined)?.trim() ||
+              (data.user.user_metadata?.full_name as string | undefined)?.trim() ||
+              data.user.email?.split('@')[0] ||
+              'User';
+            return {
+              id: data.user.id,
+              email: data.user.email || '',
+              displayName,
+            };
+          }
+        } catch {
+          // Ignore invalid Supabase token
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  if (!verifyMutationOrigin(req)) {
+    res.status(403).json({ error: 'Cross-origin mutation rejected.' });
+    return;
+  }
+
+  const user = await resolveRequestUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Please sign in to continue.' });
+    return;
+  }
+
+  req.user = user;
+  next();
+}
+
+function setPublicCorsHeaders(res: Response): void {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept, Origin');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Content-Length, Content-Range, Accept-Ranges, Content-Type'
+  );
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+}
+
+export async function createApp(): Promise<Express> {
+  const app = express();
+  app.set('trust proxy', true);
+
+  app.use('/api', (req, res, next) => {
+    if (req.path.startsWith('/uploads/') && req.path.endsWith('/chunk')) {
+      return next();
+    }
+    express.json({ limit: '1mb' })(req, res, next);
+  });
+
+  app.get('/api/config', (_req: Request, res: Response) => {
+    res.json({
+      supabaseConfigured: isSupabaseConfigured,
+      maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
+      chunkSizeBytes: CHUNK_SIZE_BYTES,
+      storageBackend: 'disk',
+    });
+  });
+
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    const user = await resolveRequestUser(req);
+    if (!user) {
+      res.status(401).json({ user: null });
+      return;
+    }
+    res.json({ user });
+  });
+
+  app.post('/api/auth/signup', async (req: Request, res: Response) => {
+    if (!verifyMutationOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+
+    try {
+      const fullName = String(req.body?.fullName || '').trim();
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+      const confirmPassword = String(req.body?.confirmPassword || '');
+
+      if (!fullName) {
+        res.status(400).json({ error: 'Please enter your full name.' });
+        return;
+      }
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (password.length < 6) {
+        res.status(400).json({ error: 'Password must be at least 6 characters.' });
+        return;
+      }
+      if (password !== confirmPassword) {
+        res.status(400).json({ error: 'Passwords do not match.' });
+        return;
+      }
+
+      const existing = db
+        .prepare('SELECT id FROM app_users WHERE email = ?')
+        .get(email) as unknown as { id: string } | undefined;
+
+      if (existing) {
+        res.status(409).json({
+          error: 'An account with this email already exists. Switch to Sign In to log in.',
+        });
+        return;
+      }
+
+      let userId: string = crypto.randomUUID();
+
+      if (supabaseAuthClient) {
+        try {
+          const { data } = await supabaseAuthClient.auth.signUp({
+            email,
+            password,
+            options: {
+              data: { display_name: fullName },
+            },
+          });
+          if (data?.user?.id) {
+            userId = data.user.id;
+          }
+        } catch (supaErr) {
+          console.warn('Supabase signup fallback:', supaErr);
+        }
+      }
+
+      const passwordHash = hashPassword(password);
+      const createdAt = new Date().toISOString();
+
+      db.prepare(
+        `INSERT INTO app_users (id, email, display_name, password_hash, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(userId, email, fullName, passwordHash, createdAt);
+
+      const sessionToken = createServerSession(userId);
+      setSessionCookie(req, res, sessionToken);
+
+      res.status(201).json({
+        user: {
+          id: userId,
+          email,
+          displayName: fullName,
+        },
+        token: sessionToken,
+      });
+    } catch (err) {
+      console.error('Signup error:', err);
+      res.status(500).json({ error: 'Unable to create account right now.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    if (!verifyMutationOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+
+      if (!email || !password) {
+        res.status(400).json({ error: 'Enter your email and password.' });
+        return;
+      }
+
+      let matchedUser: AuthenticatedUser | null = null;
+
+      const localUser = db
+        .prepare('SELECT * FROM app_users WHERE email = ?')
+        .get(email) as unknown as DbUserRow | undefined;
+
+      if (localUser && verifyPassword(password, localUser.password_hash)) {
+        matchedUser = {
+          id: localUser.id,
+          email: localUser.email,
+          displayName: localUser.display_name,
+        };
+      }
+
+      if (!matchedUser && supabaseAuthClient) {
+        try {
+          const { data } = await supabaseAuthClient.auth.signInWithPassword({ email, password });
+          if (data?.user) {
+            const displayName =
+              (data.user.user_metadata?.display_name as string | undefined)?.trim() ||
+              (data.user.user_metadata?.full_name as string | undefined)?.trim() ||
+              email.split('@')[0] ||
+              'User';
+
+            const newHash = hashPassword(password);
+            if (!localUser) {
+              db.prepare(
+                `INSERT INTO app_users (id, email, display_name, password_hash, created_at)
+                 VALUES (?, ?, ?, ?, ?)`
+              ).run(data.user.id, email, displayName, newHash, new Date().toISOString());
+            } else {
+              db.prepare('UPDATE app_users SET password_hash = ? WHERE id = ?').run(newHash, localUser.id);
+            }
+
+            matchedUser = {
+              id: localUser?.id || data.user.id,
+              email,
+              displayName,
+            };
+          }
+        } catch {
+          // Invalid credentials
+        }
+      }
+
+      if (!matchedUser) {
+        res.status(401).json({ error: 'Incorrect email or password.' });
+        return;
+      }
+
+      const sessionToken = createServerSession(matchedUser.id);
+      setSessionCookie(req, res, sessionToken);
+
+      res.json({
+        user: matchedUser,
+        token: sessionToken,
+      });
+    } catch (err) {
+      console.error('Login error:', err);
+      res.status(500).json({ error: 'Unable to sign in right now.' });
+    }
+  });
+
+  // Real-time Forgot Password via Supabase Auth email recovery
+  app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+    if (!verifyMutationOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+
+      if (!supabaseAuthClient) {
+        res.status(400).json({
+          error: 'Password reset emails require Supabase credentials configured in Secrets.',
+        });
+        return;
+      }
+
+      const redirectTo = getPublicBaseUrl(req);
+      const { error } = await supabaseAuthClient.auth.resetPasswordForEmail(email, {
+        redirectTo,
+      });
+
+      if (error) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+
+      res.json({
+        message: 'Reset link sent! Check your email inbox and click the link to set your new password.',
+      });
+    } catch (err) {
+      console.error('Forgot password error:', err);
+      res.status(500).json({ error: 'Unable to send password reset email.' });
+    }
+  });
+
+  // Complete password recovery using Supabase recovery access_token from URL redirect
+  app.post('/api/auth/reset-password-token', async (req: Request, res: Response) => {
+    if (!verifyMutationOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+
+    try {
+      const accessToken = String(req.body?.accessToken || '').trim();
+      const newPassword = String(req.body?.newPassword || '');
+      const confirmPassword = String(req.body?.confirmPassword || '');
+
+      if (!accessToken) {
+        res.status(400).json({ error: 'Missing recovery token.' });
+        return;
+      }
+      if (newPassword.length < 6) {
+        res.status(400).json({ error: 'New password must be at least 6 characters.' });
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        res.status(400).json({ error: 'Passwords do not match.' });
+        return;
+      }
+
+      if (!isSupabaseConfigured) {
+        res.status(400).json({ error: 'Supabase is not configured.' });
+        return;
+      }
+
+      const recoveryClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { headers: { Authorization: `Bearer ${accessToken}` } },
+      });
+
+      const { data: userRes, error: userErr } = await recoveryClient.auth.getUser(accessToken);
+      if (userErr || !userRes?.user?.email) {
+        res.status(401).json({ error: 'Recovery link is invalid or expired. Request a new one.' });
+        return;
+      }
+
+      // Update Supabase user password using the recovery session
+      await recoveryClient.auth.setSession({
+        access_token: accessToken,
+        refresh_token: String(req.body?.refreshToken || accessToken),
+      }).catch(() => undefined);
+
+      const { error: updateErr } = await recoveryClient.auth.updateUser({ password: newPassword });
+      if (updateErr) {
+        res.status(400).json({ error: updateErr.message });
+        return;
+      }
+
+      const email = userRes.user.email.toLowerCase();
+      const displayName =
+        (userRes.user.user_metadata?.display_name as string | undefined)?.trim() ||
+        email.split('@')[0] ||
+        'User';
+      const newHash = hashPassword(newPassword);
+
+      const existing = db
+        .prepare('SELECT id FROM app_users WHERE email = ?')
+        .get(email) as unknown as { id: string } | undefined;
+
+      const userId = existing?.id || userRes.user.id;
+      if (existing) {
+        db.prepare('UPDATE app_users SET password_hash = ? WHERE id = ?').run(newHash, existing.id);
+      } else {
+        db.prepare(
+          `INSERT INTO app_users (id, email, display_name, password_hash, created_at)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(userId, email, displayName, newHash, new Date().toISOString());
+      }
+
+      const sessionToken = createServerSession(userId);
+      setSessionCookie(req, res, sessionToken);
+
+      res.json({
+        user: { id: userId, email, displayName },
+        token: sessionToken,
+      });
+    } catch (err) {
+      console.error('Reset password error:', err);
+      res.status(500).json({ error: 'Failed to update password.' });
+    }
+  });
+
+  // Change password while signed in (from Account tab)
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.user!.id;
+      const currentPassword = String(req.body?.currentPassword || '');
+      const newPassword = String(req.body?.newPassword || '');
+      const confirmPassword = String(req.body?.confirmPassword || '');
+
+      if (newPassword.length < 6) {
+        res.status(400).json({ error: 'New password must be at least 6 characters.' });
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        res.status(400).json({ error: 'New passwords do not match.' });
+        return;
+      }
+
+      const localUser = db
+        .prepare('SELECT * FROM app_users WHERE id = ?')
+        .get(userId) as unknown as DbUserRow | undefined;
+
+      if (!localUser || !verifyPassword(currentPassword, localUser.password_hash)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+
+      const newHash = hashPassword(newPassword);
+      db.prepare('UPDATE app_users SET password_hash = ? WHERE id = ?').run(newHash, userId);
+
+      res.json({ message: 'Password updated successfully.' });
+    } catch (err) {
+      console.error('Change password error:', err);
+      res.status(500).json({ error: 'Unable to update password.' });
+    }
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies[SESSION_COOKIE_NAME];
+    if (cookieToken) {
+      db.prepare('DELETE FROM app_sessions WHERE token_hash = ?').run(hashSessionToken(cookieToken));
+    }
+    const authHeader = req.headers.authorization || '';
+    if (authHeader.startsWith('Bearer ')) {
+      db.prepare('DELETE FROM app_sessions WHERE token_hash = ?').run(
+        hashSessionToken(authHeader.slice(7).trim())
+      );
+    }
+    clearSessionCookie(req, res);
+    res.status(204).end();
+  });
+
+  app.get('/api/buckets', requireAuth, (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.user!.id;
+      const buckets = db
+        .prepare('SELECT * FROM user_buckets WHERE user_id = ? ORDER BY created_at DESC')
+        .all(userId) as unknown as DbBucketRow[];
+
+      const enriched = buckets.map((bucket) => {
+        const stats = db
+          .prepare(
+            `SELECT COUNT(*) AS fileCount, COALESCE(SUM(size_bytes), 0) AS totalBytes
+             FROM user_files
+             WHERE user_id = ? AND bucket_id = ? AND is_folder = 0`
+          )
+          .get(userId, bucket.id) as unknown as { fileCount: number; totalBytes: number };
+
+        return {
+          ...bucket,
+          file_count: Number(stats?.fileCount || 0),
+          total_bytes: Number(stats?.totalBytes || 0),
+        };
+      });
+
+      res.json({ buckets: enriched });
+    } catch (err) {
+      console.error('List buckets error:', err);
+      res.status(500).json({ error: 'Failed to load storage buckets.' });
+    }
+  });
+
+  app.post('/api/buckets', requireAuth, (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.user!.id;
+      const rawName = String(req.body?.name || '').trim();
+      if (!rawName || rawName.length < 2) {
+        res.status(400).json({ error: 'Enter a storage name (at least 2 characters).' });
+        return;
+      }
+
+      const name = rawName.slice(0, 60);
+      let slug = sanitizeBucketSlug(name);
+
+      const existingSlug = db
+        .prepare('SELECT id FROM user_buckets WHERE user_id = ? AND slug = ?')
+        .get(userId, slug);
+
+      if (existingSlug) {
+        slug = `${slug}-${crypto.randomBytes(2).toString('hex')}`;
+      }
+
+      const id = crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+
+      db.prepare(
+        'INSERT INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
+      ).run(id, userId, name, slug, createdAt);
+
+      res.status(201).json({
+        bucket: {
+          id,
+          user_id: userId,
+          name,
+          slug,
+          created_at: createdAt,
+          file_count: 0,
+          total_bytes: 0,
+        },
+      });
+    } catch (err) {
+      console.error('Create bucket error:', err);
+      res.status(500).json({ error: 'Failed to create storage bucket.' });
+    }
+  });
+
+  app.delete('/api/buckets/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.user!.id;
+      const bucketId = String(req.params.id || '');
+
+      const bucket = db
+        .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
+        .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+
+      if (!bucket) {
+        res.status(404).json({ error: 'Storage bucket not found.' });
+        return;
+      }
+
+      const bucketFiles = db
+        .prepare('SELECT storage_key, is_folder FROM user_files WHERE user_id = ? AND bucket_id = ?')
+        .all(userId, bucketId) as unknown as Array<{ storage_key: string; is_folder: number }>;
+
+      for (const f of bucketFiles) {
+        if (!f.is_folder) {
+          const diskPath = resolveSafeDiskPath(UPLOADS_DIR, ...f.storage_key.split('/'));
+          await fs.promises.unlink(diskPath).catch(() => undefined);
+        }
+      }
+
+      const bucketDiskDir = resolveSafeDiskPath(UPLOADS_DIR, userId, bucket.slug);
+      await fs.promises.rm(bucketDiskDir, { recursive: true, force: true }).catch(() => undefined);
+
+      db.prepare('DELETE FROM user_files WHERE user_id = ? AND bucket_id = ?').run(userId, bucketId);
+      db.prepare('DELETE FROM user_buckets WHERE id = ? AND user_id = ?').run(bucketId, userId);
+
+      res.status(204).end();
+    } catch (err) {
+      console.error('Delete bucket error:', err);
+      res.status(500).json({ error: 'Failed to delete storage bucket.' });
+    }
+  });
+
+  app.get('/api/files', requireAuth, (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.user!.id;
+      const bucketId = String(req.query.bucketId || '').trim();
+      const folderPath = sanitizeFolderPath(String(req.query.folder || ''));
+      const search = String(req.query.search || '').trim();
+      const allFiles = req.query.all === '1';
+
+      let rows: DbFileRow[];
+      if (allFiles) {
+        if (search) {
+          rows = db
+            .prepare(
+              `SELECT * FROM user_files
+               WHERE user_id = ? AND is_folder = 0 AND lower(file_name) LIKE ?
+               ORDER BY created_at DESC LIMIT 500`
+            )
+            .all(userId, `%${search.toLowerCase()}%`) as unknown as DbFileRow[];
+        } else {
+          rows = db
+            .prepare(
+              `SELECT * FROM user_files
+               WHERE user_id = ? AND is_folder = 0
+               ORDER BY created_at DESC LIMIT 500`
+            )
+            .all(userId) as unknown as DbFileRow[];
+        }
+      } else if (search) {
+        rows = db
+          .prepare(
+            `SELECT * FROM user_files
+             WHERE user_id = ? AND bucket_id = ? AND lower(file_name) LIKE ?
+             ORDER BY is_folder DESC, created_at DESC`
+          )
+          .all(userId, bucketId, `%${search.toLowerCase()}%`) as unknown as DbFileRow[];
+      } else {
+        rows = db
+          .prepare(
+            `SELECT * FROM user_files
+             WHERE user_id = ? AND bucket_id = ? AND folder_path = ?
+             ORDER BY is_folder DESC, created_at DESC`
+          )
+          .all(userId, bucketId, folderPath) as unknown as DbFileRow[];
+      }
+
+      const stats = db
+        .prepare(
+          bucketId && !allFiles
+            ? `SELECT COALESCE(SUM(size_bytes), 0) AS totalBytes, COUNT(*) AS totalFiles
+               FROM user_files WHERE user_id = ? AND bucket_id = ? AND is_folder = 0`
+            : `SELECT COALESCE(SUM(size_bytes), 0) AS totalBytes, COUNT(*) AS totalFiles
+               FROM user_files WHERE user_id = ? AND is_folder = 0`
+        )
+        .get(...(bucketId && !allFiles ? [userId, bucketId] : [userId])) as unknown as {
+        totalBytes: number;
+        totalFiles: number;
+      };
+
+      res.json({
+        files: rows.map((row) => serializeFileRow(req, row)),
+        totalBytes: Number(stats?.totalBytes || 0),
+        totalFiles: Number(stats?.totalFiles || 0),
+        folderPath,
+      });
+    } catch (err) {
+      console.error('List files error:', err);
+      res.status(500).json({ error: 'Failed to load files.' });
+    }
+  });
+
+  app.post('/api/folders', requireAuth, (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.user!.id;
+      const bucketId = String(req.body?.bucketId || '').trim();
+      const rawName = String(req.body?.name || '');
+      const folderName = sanitizeFileName(rawName).replace(/\//g, '');
+      const parentFolder = sanitizeFolderPath(String(req.body?.folderPath || ''));
+
+      const bucket = db
+        .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
+        .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+
+      if (!bucket) {
+        res.status(404).json({ error: 'Storage bucket not found.' });
+        return;
+      }
+
+      if (!folderName || folderName === '.' || folderName === '..') {
+        res.status(400).json({ error: 'Please enter a valid folder name.' });
+        return;
+      }
+
+      const existing = db
+        .prepare(
+          `SELECT id FROM user_files
+           WHERE user_id = ? AND bucket_id = ? AND folder_path = ? AND file_name = ? AND is_folder = 1`
+        )
+        .get(userId, bucketId, parentFolder, folderName);
+
+      if (existing) {
+        res.status(409).json({ error: `Folder "${folderName}" already exists here.` });
+        return;
+      }
+
+      const id = crypto.randomUUID();
+      const folderKey = [userId, bucket.slug, parentFolder, folderName].filter(Boolean).join('/');
+      const createdAt = new Date().toISOString();
+
+      db.prepare(
+        `INSERT INTO user_files
+          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'inode/directory', 0, 1, '', 'disk', ?)`
+      ).run(id, userId, bucketId, folderName, parentFolder, folderKey, createdAt);
+
+      const created = db
+        .prepare('SELECT * FROM user_files WHERE id = ?')
+        .get(id) as unknown as DbFileRow;
+
+      res.status(201).json({ folder: serializeFileRow(req, created) });
+    } catch (err) {
+      console.error('Create folder error:', err);
+      res.status(500).json({ error: 'Failed to create folder.' });
+    }
+  });
+
+  // Initialize fast parallel chunked upload (up to 6 GB)
+  app.post('/api/uploads/init', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.user!.id;
+      const bucketId = String(req.body?.bucketId || '').trim();
+      const rawName = String(req.body?.fileName || '');
+      const fileSize = Number(req.body?.fileSize ?? -1);
+      const folderPath = sanitizeFolderPath(String(req.body?.folderPath || ''));
+      const clientMime = String(req.body?.mimeType || '');
+
+      const bucket = db
+        .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
+        .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+
+      if (!bucket) {
+        res.status(400).json({ error: 'Please create or select a storage bucket first.' });
+        return;
+      }
+
+      if (!rawName || !Number.isFinite(fileSize) || fileSize < 0) {
+        res.status(400).json({ error: 'Invalid file metadata.' });
+        return;
+      }
+
+      if (fileSize > MAX_FILE_SIZE_BYTES) {
+        res.status(413).json({ error: 'File exceeds the 6 GB maximum upload limit.' });
+        return;
+      }
+
+      let safeName = sanitizeFileName(rawName);
+      const existingRows = db
+        .prepare(
+          `SELECT file_name FROM user_files
+           WHERE user_id = ? AND bucket_id = ? AND folder_path = ? AND is_folder = 0`
+        )
+        .all(userId, bucketId, folderPath) as unknown as Array<{ file_name: string }>;
+
+      const existingSet = new Set(existingRows.map((r) => r.file_name));
+      if (existingSet.has(safeName)) {
+        const ext = path.extname(safeName);
+        const stem = path.basename(safeName, ext);
+        let counter = 2;
+        while (existingSet.has(`${stem}_${counter}${ext}`)) {
+          counter += 1;
+        }
+        safeName = `${stem}_${counter}${ext}`;
+      }
+
+      const mimeType = inferMimeType(safeName, clientMime);
+      const storageKey = [userId, bucket.slug, folderPath, safeName].filter(Boolean).join('/');
+      const uploadId = crypto.randomUUID();
+      const tempFilePath = resolveSafeDiskPath(TEMP_DIR, `${uploadId}.part`);
+
+      // Pre-create sparse temp file of exact size so parallel chunk streams write at native disk speed
+      const handle = await fs.promises.open(tempFilePath, 'w');
+      try {
+        if (fileSize > 0) {
+          await handle.truncate(fileSize);
+        }
+      } finally {
+        await handle.close();
+      }
+
+      activeUploads.set(uploadId, {
+        uploadId,
+        userId,
+        bucketId: bucket.id,
+        bucketSlug: bucket.slug,
+        fileName: safeName,
+        folderPath,
+        storageKey,
+        mimeType,
+        fileSize,
+        partBytes: new Map<number, number>(),
+        tempFilePath,
+        lastActivityAt: Date.now(),
+      });
+
+      res.status(201).json({
+        uploadId,
+        chunkSize: CHUNK_SIZE_BYTES,
+        fileName: safeName,
+        storageKey,
+      });
+    } catch (err) {
+      console.error('Upload init error:', err);
+      res.status(500).json({ error: 'Failed to initialize upload.' });
+    }
+  });
+
+  // High-speed native WriteStream chunk receiver (supports parallel chunk writes)
+  app.put('/api/uploads/:uploadId/chunk', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uploadId = String(req.params.uploadId || '');
+    const session = activeUploads.get(uploadId);
+
+    if (!session) {
+      res.status(404).json({ error: 'Upload session not found or expired.' });
+      return;
+    }
+
+    if (session.userId !== req.user!.id) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+
+    const partNumber = Number(req.headers['x-part-number'] || '1');
+    const offset = Number(req.headers['x-chunk-offset'] || '0');
+
+    if (!Number.isInteger(partNumber) || partNumber < 1 || !Number.isInteger(offset) || offset < 0) {
+      res.status(400).json({ error: 'Invalid chunk headers.' });
+      return;
+    }
+
+    try {
+      session.lastActivityAt = Date.now();
+      let chunkTotal = 0;
+
+      const limiter = new Transform({
+        transform(chunk, _encoding, callback) {
+          const len = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+          if (chunkTotal + len > MAX_CHUNK_PAYLOAD_BYTES) {
+            callback(new Error('Chunk exceeds maximum payload limit'));
+            return;
+          }
+          if (offset + chunkTotal + len > session.fileSize) {
+            callback(new Error('Chunk exceeds declared file size'));
+            return;
+          }
+          chunkTotal += len;
+          callback(null, chunk);
+        },
+      });
+
+      const writeStream = fs.createWriteStream(session.tempFilePath, {
+        flags: 'r+',
+        start: offset,
+        highWaterMark: 256 * 1024,
+      });
+
+      await pipeline(req, limiter, writeStream);
+
+      session.partBytes.set(partNumber, chunkTotal);
+      let totalReceived = 0;
+      for (const bytes of session.partBytes.values()) {
+        totalReceived += bytes;
+      }
+
+      res.json({ receivedBytes: totalReceived, partNumber });
+    } catch (err) {
+      console.error('Chunk stream error:', err);
+      res.status(500).json({ error: 'Failed while streaming upload chunk.' });
+    }
+  });
+
+  app.post('/api/uploads/:uploadId/complete', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uploadId = String(req.params.uploadId || '');
+    const session = activeUploads.get(uploadId);
+
+    if (!session) {
+      res.status(404).json({ error: 'Upload session not found.' });
+      return;
+    }
+
+    if (session.userId !== req.user!.id) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+
+    try {
+      let totalReceived = 0;
+      for (const bytes of session.partBytes.values()) {
+        totalReceived += bytes;
+      }
+
+      if (session.fileSize > 0 && totalReceived < session.fileSize) {
+        res.status(400).json({
+          error: `Incomplete upload: received ${totalReceived} of ${session.fileSize} bytes.`,
+        });
+        return;
+      }
+
+      const finalDiskPath = resolveSafeDiskPath(UPLOADS_DIR, ...session.storageKey.split('/'));
+      await fs.promises.mkdir(path.dirname(finalDiskPath), { recursive: true });
+      try {
+        await fs.promises.rename(session.tempFilePath, finalDiskPath);
+      } catch {
+        await fs.promises.copyFile(session.tempFilePath, finalDiskPath);
+        await fs.promises.unlink(session.tempFilePath).catch(() => undefined);
+      }
+
+      const id = crypto.randomUUID();
+      const publicUrl = buildPublicFileUrl(req, session.storageKey);
+      const createdAt = new Date().toISOString();
+
+      db.prepare(
+        `INSERT INTO user_files
+          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'disk', ?)`
+      ).run(
+        id,
+        session.userId,
+        session.bucketId,
+        session.fileName,
+        session.folderPath,
+        session.storageKey,
+        session.mimeType,
+        session.fileSize,
+        publicUrl,
+        createdAt
+      );
+
+      activeUploads.delete(uploadId);
+
+      const created = db
+        .prepare('SELECT * FROM user_files WHERE id = ?')
+        .get(id) as unknown as DbFileRow;
+
+      res.status(201).json({ file: serializeFileRow(req, created) });
+    } catch (err) {
+      console.error('Upload complete error:', err);
+      res.status(500).json({ error: 'Failed to finalize uploaded file.' });
+    }
+  });
+
+  app.delete('/api/uploads/:uploadId', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uploadId = String(req.params.uploadId || '');
+    const session = activeUploads.get(uploadId);
+
+    if (!session) {
+      res.status(204).end();
+      return;
+    }
+
+    if (session.userId !== req.user!.id) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+
+    activeUploads.delete(uploadId);
+    await fs.promises.unlink(session.tempFilePath).catch(() => undefined);
+    res.status(204).end();
+  });
+
+  app.delete('/api/files/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.user!.id;
+      const fileId = String(req.params.id || '');
+
+      const target = db
+        .prepare('SELECT * FROM user_files WHERE id = ? AND user_id = ?')
+        .get(fileId, userId) as unknown as DbFileRow | undefined;
+
+      if (!target) {
+        res.status(404).json({ error: 'File not found.' });
+        return;
+      }
+
+      if (target.is_folder) {
+        const folderFullPath = target.folder_path
+          ? `${target.folder_path}/${target.file_name}`
+          : target.file_name;
+
+        const children = db
+          .prepare(
+            `SELECT * FROM user_files
+             WHERE user_id = ? AND bucket_id = ? AND (folder_path = ? OR folder_path LIKE ?)`
+          )
+          .all(userId, target.bucket_id, folderFullPath, `${folderFullPath}/%`) as unknown as DbFileRow[];
+
+        for (const child of children) {
+          if (!child.is_folder) {
+            const childDisk = resolveSafeDiskPath(UPLOADS_DIR, ...child.storage_key.split('/'));
+            await fs.promises.unlink(childDisk).catch(() => undefined);
+          }
+          db.prepare('DELETE FROM user_files WHERE id = ? AND user_id = ?').run(child.id, userId);
+        }
+
+        const diskFolder = resolveSafeDiskPath(UPLOADS_DIR, ...target.storage_key.split('/'));
+        await fs.promises.rm(diskFolder, { recursive: true, force: true }).catch(() => undefined);
+      } else {
+        const fileDisk = resolveSafeDiskPath(UPLOADS_DIR, ...target.storage_key.split('/'));
+        await fs.promises.unlink(fileDisk).catch(() => undefined);
+      }
+
+      db.prepare('DELETE FROM user_files WHERE id = ? AND user_id = ?').run(fileId, userId);
+      res.status(204).end();
+    } catch (err) {
+      console.error('Delete file error:', err);
+      res.status(500).json({ error: 'Failed to delete item.' });
+    }
+  });
+
+  // Public CORS-enabled direct asset endpoint (continues working 24/7 even when logged out)
+  app.options('/files/*', (_req: Request, res: Response) => {
+    setPublicCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.get('/files/*', async (req: Request, res: Response) => {
+    setPublicCorsHeaders(res);
+
+    try {
+      const wildcard = String(req.params[0] || '');
+      const segments = wildcard
+        .split('/')
+        .map((seg) => {
+          try {
+            return decodeURIComponent(seg);
+          } catch {
+            return seg;
+          }
+        })
+        .filter((seg) => seg.length > 0);
+
+      const hasUnsafeSegment = segments.some(
+        (seg) =>
+          seg === '.' ||
+          seg === '..' ||
+          seg.includes('/') ||
+          seg.includes('\\') ||
+          seg.includes('\0')
+      );
+
+      if (hasUnsafeSegment || segments.length < 2) {
+        res.status(404).json({ error: 'File not found.' });
+        return;
+      }
+
+      const fileName = segments[segments.length - 1];
+      const mimeType = inferMimeType(fileName);
+      const diskPath = resolveSafeDiskPath(UPLOADS_DIR, ...segments);
+
+      let stats: fs.Stats;
+      try {
+        stats = await fs.promises.stat(diskPath);
+      } catch {
+        res.status(404).json({ error: 'File not found.' });
+        return;
+      }
+
+      if (!stats.isFile()) {
+        res.status(404).json({ error: 'Not a file.' });
+        return;
+      }
+
+      const fileSize = stats.size;
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && fileSize > 0) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+
+        if (start >= fileSize || end < start) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+
+        const contentLength = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(contentLength));
+
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+
+        fs.createReadStream(diskPath, { start, end, highWaterMark: 256 * 1024 }).pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(fileSize));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+
+      fs.createReadStream(diskPath, { highWaterMark: 256 * 1024 }).pipe(res);
+    } catch (err) {
+      console.error('Serve public file error:', err);
+      res.status(404).json({ error: 'File unavailable.' });
+    }
+  });
+
+  if (!IS_VERCEL) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  return app;
+}
+
+if (!IS_VERCEL) {
+  createApp()
+    .then((app) => {
+      const server = http.createServer(app);
+      server.requestTimeout = 0;
+      server.headersTimeout = 60_000;
+      server.keepAliveTimeout = 65_000;
+
+      server.listen(PORT, '0.0.0.0', () => {
+        console.log(`AssetVault Storage listening on http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+}

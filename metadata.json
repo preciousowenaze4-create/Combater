@@ -1,0 +1,6 @@
+{
+  "name": "AssetVault Storage",
+  "description": "Standalone large-file asset hosting and CDN dashboard with Supabase authentication, 6GB streaming uploads, and CORS-enabled direct URLs for browser games and web applications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

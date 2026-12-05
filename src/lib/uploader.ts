@@ -1,0 +1,309 @@
+import type { UserFileRecord } from '../types';
+
+export interface UploadProgressPayload {
+  uploadedBytes: number;
+  fileSize: number;
+  progressPct: number;
+  speedBytesPerSec: number;
+}
+
+interface InitResponse {
+  uploadId: string;
+  chunkSize: number;
+  fileName: string;
+  storageKey: string;
+}
+
+interface ChunkJob {
+  partNumber: number;
+  offset: number;
+  end: number;
+}
+
+export class UploadCancelledError extends Error {
+  constructor() {
+    super('Upload cancelled');
+    this.name = 'UploadCancelledError';
+  }
+}
+
+export async function streamLargeFileUpload(params: {
+  file: File;
+  bucketId: string;
+  folderPath: string;
+  authToken?: string;
+  onProgress: (progress: UploadProgressPayload) => void;
+  onPhaseChange?: (phase: 'uploading' | 'finalizing') => void;
+  registerAbort: (abortFn: () => void) => void;
+}): Promise<UserFileRecord> {
+  const { file, bucketId, folderPath, authToken, onProgress, onPhaseChange, registerAbort } =
+    params;
+
+  let cancelled = false;
+  const activeXhrs = new Set<XMLHttpRequest>();
+  let uploadId = '';
+
+  const authHeaders: Record<string, string> = {
+    'X-Requested-With': 'AssetVault',
+  };
+  if (authToken) {
+    authHeaders.Authorization = `Bearer ${authToken}`;
+  }
+
+  const abortFn = () => {
+    cancelled = true;
+    for (const xhr of activeXhrs) {
+      xhr.abort();
+    }
+    activeXhrs.clear();
+    if (uploadId) {
+      fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: authHeaders,
+      }).catch(() => undefined);
+    }
+  };
+  registerAbort(abortFn);
+
+  const initRes = await fetch('/api/uploads/init', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({
+      bucketId,
+      fileName: file.name,
+      fileSize: file.size,
+      folderPath,
+      mimeType: file.type || 'application/octet-stream',
+    }),
+  });
+
+  if (!initRes.ok) {
+    const errBody = await initRes.json().catch(() => ({}));
+    throw new Error(errBody.error || 'Failed to initialize upload.');
+  }
+
+  const initData = (await initRes.json()) as InitResponse;
+  uploadId = initData.uploadId;
+  const chunkSize = initData.chunkSize || 3 * 1024 * 1024;
+  const totalBytes = file.size;
+
+  if (cancelled) {
+    abortFn();
+    throw new UploadCancelledError();
+  }
+
+  onPhaseChange?.('uploading');
+
+  const jobs: ChunkJob[] = [];
+  if (totalBytes === 0) {
+    jobs.push({ partNumber: 1, offset: 0, end: 0 });
+  } else {
+    let offset = 0;
+    let partNumber = 1;
+    while (offset < totalBytes) {
+      const end = Math.min(offset + chunkSize, totalBytes);
+      jobs.push({ partNumber, offset, end });
+      offset = end;
+      partNumber += 1;
+    }
+  }
+
+  const startTime = performance.now();
+  const partLoadedMap = new Map<number, number>();
+  let nextIndex = 0;
+
+  const emitProgress = () => {
+    let uploadedBytes = 0;
+    for (const loaded of partLoadedMap.values()) {
+      uploadedBytes += loaded;
+    }
+    uploadedBytes = Math.min(uploadedBytes, totalBytes);
+    const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.1);
+    const speedBytesPerSec = uploadedBytes / elapsedSec;
+    const progressPct = totalBytes > 0 ? Math.min((uploadedBytes / totalBytes) * 100, 99.5) : 100;
+    onProgress({
+      uploadedBytes,
+      fileSize: totalBytes,
+      progressPct,
+      speedBytesPerSec,
+    });
+  };
+
+  // Run 3 parallel chunk workers for rapid multi-GB uploads
+  const concurrency = Math.min(3, jobs.length);
+  const runWorker = async () => {
+    while (true) {
+      if (cancelled) throw new UploadCancelledError();
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= jobs.length) return;
+
+      const job = jobs[idx];
+      const slice = file.slice(job.offset, job.end);
+
+      await uploadChunkWithRetry({
+        uploadId,
+        authHeaders,
+        partNumber: job.partNumber,
+        offset: job.offset,
+        blob: slice,
+        onChunkProgress: (loaded) => {
+          partLoadedMap.set(job.partNumber, loaded);
+          emitProgress();
+        },
+        registerXhr: (xhr) => activeXhrs.add(xhr),
+        unregisterXhr: (xhr) => activeXhrs.delete(xhr),
+        isCancelled: () => cancelled,
+      });
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+
+  if (cancelled) {
+    throw new UploadCancelledError();
+  }
+
+  onPhaseChange?.('finalizing');
+
+  const completeRes = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: authHeaders,
+  });
+
+  if (!completeRes.ok) {
+    const errBody = await completeRes.json().catch(() => ({}));
+    throw new Error(errBody.error || 'Failed to finalize uploaded file.');
+  }
+
+  const completeData = (await completeRes.json()) as { file: UserFileRecord };
+  const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.1);
+
+  onProgress({
+    uploadedBytes: totalBytes,
+    fileSize: totalBytes,
+    progressPct: 100,
+    speedBytesPerSec: totalBytes / elapsedSec,
+  });
+
+  return completeData.file;
+}
+
+async function uploadChunkWithRetry(params: {
+  uploadId: string;
+  authHeaders: Record<string, string>;
+  partNumber: number;
+  offset: number;
+  blob: Blob;
+  onChunkProgress: (loaded: number) => void;
+  registerXhr: (xhr: XMLHttpRequest) => void;
+  unregisterXhr: (xhr: XMLHttpRequest) => void;
+  isCancelled: () => boolean;
+}): Promise<void> {
+  const maxAttempts = 3;
+  let lastError: Error = new Error('Chunk upload failed.');
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (params.isCancelled()) {
+      throw new UploadCancelledError();
+    }
+    try {
+      await uploadSingleChunk(params);
+      return;
+    } catch (err) {
+      if (err instanceof UploadCancelledError) {
+        throw err;
+      }
+      lastError = err instanceof Error ? err : new Error('Chunk upload failed.');
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+function uploadSingleChunk(params: {
+  uploadId: string;
+  authHeaders: Record<string, string>;
+  partNumber: number;
+  offset: number;
+  blob: Blob;
+  onChunkProgress: (loaded: number) => void;
+  registerXhr: (xhr: XMLHttpRequest) => void;
+  unregisterXhr: (xhr: XMLHttpRequest) => void;
+  isCancelled: () => boolean;
+}): Promise<void> {
+  const {
+    uploadId,
+    authHeaders,
+    partNumber,
+    offset,
+    blob,
+    onChunkProgress,
+    registerXhr,
+    unregisterXhr,
+    isCancelled,
+  } = params;
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    registerXhr(xhr);
+
+    xhr.open('PUT', `/api/uploads/${encodeURIComponent(uploadId)}/chunk`, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'AssetVault');
+    if (authHeaders.Authorization) {
+      xhr.setRequestHeader('Authorization', authHeaders.Authorization);
+    }
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Part-Number', String(partNumber));
+    xhr.setRequestHeader('X-Chunk-Offset', String(offset));
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        onChunkProgress(event.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      unregisterXhr(xhr);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onChunkProgress(blob.size);
+        resolve();
+      } else {
+        let message = `Chunk upload failed (HTTP ${xhr.status})`;
+        try {
+          const parsed = JSON.parse(xhr.responseText);
+          if (parsed?.error) message = parsed.error;
+        } catch {
+          // Ignore non-JSON
+        }
+        reject(new Error(message));
+      }
+    };
+
+    xhr.onerror = () => {
+      unregisterXhr(xhr);
+      if (isCancelled()) {
+        reject(new UploadCancelledError());
+      } else {
+        reject(new Error('Network error during chunk upload.'));
+      }
+    };
+
+    xhr.onabort = () => {
+      unregisterXhr(xhr);
+      reject(new UploadCancelledError());
+    };
+
+    xhr.send(blob);
+  });
+}

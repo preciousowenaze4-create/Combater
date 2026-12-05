@@ -1,0 +1,18 @@
+{
+  "name": "AssetVault Storage",
+  "short_name": "AssetVault",
+  "description": "Large file and 3D asset storage with permanent public URLs.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/app-logo.jpg",
+      "sizes": "1024x1024",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}
