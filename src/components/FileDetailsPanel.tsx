@@ -13,7 +13,13 @@ import {
   X,
 } from 'lucide-react';
 import type { UserFileRecord } from '../types';
-import { buildGameSnippet, formatBytes, formatDate, getAssetKind } from '../lib/formatters';
+import {
+  buildGameSnippet,
+  formatBytes,
+  formatDate,
+  getAssetKind,
+  resolvePublicFileUrl,
+} from '../lib/formatters';
 
 interface FileDetailsPanelProps {
   file: UserFileRecord | null;
@@ -28,13 +34,35 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
   const [deleting, setDeleting] = useState(false);
   const [urlStatus, setUrlStatus] = useState<'idle' | 'checking' | 'live' | 'error'>('idle');
 
+  const directUrl = file ? resolvePublicFileUrl(file) : '';
+  const isPrivatePreviewHost =
+    typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
+
   useEffect(() => {
     setCopiedUrl(false);
     setCopiedSnippet(false);
     setConfirmingDelete(false);
     setDeleting(false);
-    setUrlStatus('idle');
-  }, [file?.id]);
+
+    if (!file || !directUrl) {
+      setUrlStatus('idle');
+      return;
+    }
+
+    let active = true;
+    setUrlStatus('checking');
+    fetch(directUrl, { method: 'HEAD', credentials: 'include' })
+      .then((res) => {
+        if (active) setUrlStatus(res.ok ? 'live' : 'error');
+      })
+      .catch(() => {
+        if (active) setUrlStatus('error');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [file?.id, directUrl]);
 
   if (!file) {
     return (
@@ -56,7 +84,7 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
 
   const handleCopyUrl = async () => {
     try {
-      await navigator.clipboard.writeText(file.public_url);
+      await navigator.clipboard.writeText(directUrl);
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 2000);
     } catch {
@@ -77,7 +105,7 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
   const handleVerifyLiveUrl = async () => {
     setUrlStatus('checking');
     try {
-      const res = await fetch(file.public_url, { method: 'HEAD' });
+      const res = await fetch(directUrl, { method: 'HEAD', credentials: 'include' });
       setUrlStatus(res.ok ? 'live' : 'error');
     } catch {
       setUrlStatus('error');
@@ -98,7 +126,7 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
       return (
         <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
           <img
-            src={file.public_url}
+            src={directUrl}
             alt={file.file_name}
             referrerPolicy="no-referrer"
             className="max-h-52 w-full object-contain"
@@ -114,7 +142,7 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
             <FileAudio className="h-5 w-5 text-emerald-600" />
             <span className="text-xs font-medium">Audio Stream Preview</span>
           </div>
-          <audio controls preload="metadata" src={file.public_url} className="w-full" />
+          <audio controls preload="metadata" src={directUrl} className="w-full" />
         </div>
       );
     }
@@ -122,7 +150,7 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
     if (kind === 'video') {
       return (
         <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-950">
-          <video controls preload="metadata" src={file.public_url} className="max-h-52 w-full" />
+          <video controls preload="metadata" src={directUrl} className="max-h-52 w-full" />
         </div>
       );
     }
@@ -205,10 +233,16 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
               id="direct-public-url"
               type="text"
               readOnly
-              value={file.public_url}
+              value={directUrl}
               onFocus={(e) => e.currentTarget.select()}
               className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-800 focus:border-emerald-600 focus:outline-none"
             />
+            {isPrivatePreviewHost && (
+              <p className="text-[11px] leading-relaxed text-amber-700">
+                Private dev preview URL: external AIs and other devices require publishing this app
+                or hosting on a public server so they are not blocked by AI Studio login.
+              </p>
+            )}
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -229,7 +263,7 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
               </button>
 
               <a
-                href={file.public_url}
+                href={directUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
@@ -317,7 +351,7 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
         ) : (
           <div className="flex items-center justify-between gap-3">
             <a
-              href={file.public_url}
+              href={directUrl}
               download={file.file_name}
               className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
             >

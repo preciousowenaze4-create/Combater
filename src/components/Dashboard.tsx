@@ -31,7 +31,12 @@ import {
   X,
 } from 'lucide-react';
 import type { AuthUser, RuntimeConfig, StorageBucket, UploadTask, UserFileRecord } from '../types';
-import { formatBytes, formatDate, getAssetKind } from '../lib/formatters';
+import {
+  formatBytes,
+  formatDate,
+  getAssetKind,
+  resolvePublicFileUrl,
+} from '../lib/formatters';
 import { streamLargeFileUpload, UploadCancelledError } from '../lib/uploader';
 import { FileDetailsPanel } from './FileDetailsPanel';
 import { UploadQueueDrawer } from './UploadQueueDrawer';
@@ -503,7 +508,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
 
   const handleCopyQuickUrl = async (item: UserFileRecord) => {
     try {
-      await navigator.clipboard.writeText(item.public_url);
+      await navigator.clipboard.writeText(resolvePublicFileUrl(item));
       setCopiedId(item.id);
       setTimeout(() => setCopiedId(''), 1800);
     } catch {
@@ -1255,7 +1260,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                           {item.file_name}
                         </p>
                         <p className="truncate font-mono text-[11px] text-slate-400">
-                          {item.public_url}
+                          {resolvePublicFileUrl(item)}
                         </p>
                       </div>
                     </div>

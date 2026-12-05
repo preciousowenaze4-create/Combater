@@ -3,8 +3,8 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index" },
-    { "source": "/files/(.*)", "destination": "/api/index" },
+    { "source": "/api/(.*)", "destination": "/api/index?__av_path=/api/$1" },
+    { "source": "/files/(.*)", "destination": "/api/index?__av_path=/files/$1" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

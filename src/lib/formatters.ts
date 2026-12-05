@@ -63,8 +63,45 @@ export function getAssetKind(fileName: string, mimeType = ''): AssetKind {
   return 'file';
 }
 
+export function resolvePublicFileUrl(file: Pick<UserFileRecord, 'public_url' | 'storage_key'>): string {
+  const raw = file.public_url || '';
+  if (typeof window === 'undefined') return raw;
+
+  const encodeStoragePath = (key: string) =>
+    key
+      .split('/')
+      .filter(Boolean)
+      .map((part) => encodeURIComponent(part))
+      .join('/');
+
+  const currentOrigin = window.location.origin;
+  const isLocalBrowser =
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1' ||
+    window.location.hostname === '0.0.0.0';
+
+  if (!raw) {
+    return file.storage_key ? `${currentOrigin}/files/${encodeStoragePath(file.storage_key)}` : '';
+  }
+
+  try {
+    const parsed = new URL(raw, currentOrigin);
+    const urlIsLocal =
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '0.0.0.0';
+
+    if ((urlIsLocal && !isLocalBrowser) || (window.location.protocol === 'https:' && parsed.protocol === 'http:' && !urlIsLocal)) {
+      return `${currentOrigin}${parsed.pathname}${parsed.search}`;
+    }
+    return parsed.toString();
+  } catch {
+    return file.storage_key ? `${currentOrigin}/files/${encodeStoragePath(file.storage_key)}` : raw;
+  }
+}
+
 export function buildGameSnippet(file: UserFileRecord): { label: string; code: string } {
-  const url = file.public_url;
+  const url = resolvePublicFileUrl(file);
   const lower = file.file_name.toLowerCase();
 
   if (/\.(glb|gltf)$/.test(lower)) {

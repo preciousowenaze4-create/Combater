@@ -139,6 +139,27 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_user_files_storage_key
     ON user_files (storage_key);
+
+  CREATE TABLE IF NOT EXISTS upload_sessions (
+    upload_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    bucket_id TEXT NOT NULL,
+    bucket_slug TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    folder_path TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    temp_file_path TEXT NOT NULL,
+    last_activity_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS upload_parts (
+    upload_id TEXT NOT NULL,
+    part_number INTEGER NOT NULL,
+    byte_count INTEGER NOT NULL,
+    PRIMARY KEY (upload_id, part_number)
+  );
 `);
 
 try {
@@ -310,7 +331,10 @@ function clearSessionCookie(req: Request, res: Response): void {
 }
 
 function sanitizeFileName(rawName: string): string {
-  const base = path.basename(rawName || 'file').replace(/[\0<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  const base = path
+    .basename(rawName || 'file')
+    .replace(/[\0<>:"/\\|?*#%?\x00-\x1f]/g, '_')
+    .trim();
   const cleaned = base.replace(/^\.+/, '').slice(0, 200);
   return cleaned || 'asset.bin';
 }
@@ -393,18 +417,60 @@ function inferMimeType(fileName: string, clientMime?: string): string {
   return 'application/octet-stream';
 }
 
+function isLocalHostHeader(host: string): boolean {
+  const hostname = host.split(':')[0]?.toLowerCase() || '';
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '0.0.0.0';
+}
+
 function getPublicBaseUrl(req: Request): string {
-  const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
-  const proto = forwardedProto || req.protocol || 'http';
-  const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
-  const host = forwardedHost || req.get('host');
-  if (host) {
-    return `${proto}://${host}`;
+  const envPublic = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (envPublic.startsWith('http://') || envPublic.startsWith('https://')) {
+    return envPublic;
   }
+
+  const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+  const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
+  const rawHost = forwardedHost || req.get('host') || '';
+
+  if (rawHost && !isLocalHostHeader(rawHost)) {
+    const proto = forwardedProto || 'https';
+    return `${proto}://${rawHost}`;
+  }
+
+  const originHeader = (req.headers.origin || '').trim();
+  if (originHeader.startsWith('http://') || originHeader.startsWith('https://')) {
+    try {
+      const parsedOrigin = new URL(originHeader);
+      if (!isLocalHostHeader(parsedOrigin.host) || !rawHost) {
+        return parsedOrigin.origin;
+      }
+    } catch {
+      // Ignore malformed origin
+    }
+  }
+
+  const refererHeader = (req.headers.referer || '').trim();
+  if (refererHeader.startsWith('http://') || refererHeader.startsWith('https://')) {
+    try {
+      const parsedReferer = new URL(refererHeader);
+      if (!isLocalHostHeader(parsedReferer.host)) {
+        return parsedReferer.origin;
+      }
+    } catch {
+      // Ignore malformed referer
+    }
+  }
+
   const appUrl = (process.env.APP_URL || '').trim();
   if (appUrl.startsWith('http://') || appUrl.startsWith('https://')) {
     return appUrl.replace(/\/+$/, '');
   }
+
+  if (rawHost) {
+    const proto = forwardedProto || req.protocol || 'http';
+    return `${proto}://${rawHost}`;
+  }
+
   return `http://localhost:${PORT}`;
 }
 
@@ -1219,6 +1285,7 @@ export async function createApp(): Promise<Express> {
         await handle.close();
       }
 
+      const now = Date.now();
       activeUploads.set(uploadId, {
         uploadId,
         userId,
@@ -1231,8 +1298,26 @@ export async function createApp(): Promise<Express> {
         fileSize,
         partBytes: new Map<number, number>(),
         tempFilePath,
-        lastActivityAt: Date.now(),
+        lastActivityAt: now,
       });
+
+      db.prepare(
+        `INSERT INTO upload_sessions
+          (upload_id, user_id, bucket_id, bucket_slug, file_name, folder_path, storage_key, mime_type, file_size, temp_file_path, last_activity_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        uploadId,
+        userId,
+        bucket.id,
+        bucket.slug,
+        safeName,
+        folderPath,
+        storageKey,
+        mimeType,
+        fileSize,
+        tempFilePath,
+        now
+      );
 
       res.status(201).json({
         uploadId,
@@ -1246,10 +1331,61 @@ export async function createApp(): Promise<Express> {
     }
   });
 
+  function loadUploadSession(uploadId: string): UploadSession | undefined {
+    const cached = activeUploads.get(uploadId);
+    if (cached) return cached;
+
+    const row = db
+      .prepare('SELECT * FROM upload_sessions WHERE upload_id = ?')
+      .get(uploadId) as
+      | {
+          upload_id: string;
+          user_id: string;
+          bucket_id: string;
+          bucket_slug: string;
+          file_name: string;
+          folder_path: string;
+          storage_key: string;
+          mime_type: string;
+          file_size: number;
+          temp_file_path: string;
+          last_activity_at: number;
+        }
+      | undefined;
+
+    if (!row) return undefined;
+
+    const parts = db
+      .prepare('SELECT part_number, byte_count FROM upload_parts WHERE upload_id = ?')
+      .all(uploadId) as Array<{ part_number: number; byte_count: number }>;
+
+    const partBytes = new Map<number, number>();
+    for (const p of parts) {
+      partBytes.set(Number(p.part_number), Number(p.byte_count));
+    }
+
+    const hydrated: UploadSession = {
+      uploadId: row.upload_id,
+      userId: row.user_id,
+      bucketId: row.bucket_id,
+      bucketSlug: row.bucket_slug,
+      fileName: row.file_name,
+      folderPath: row.folder_path,
+      storageKey: row.storage_key,
+      mimeType: row.mime_type,
+      fileSize: Number(row.file_size),
+      partBytes,
+      tempFilePath: row.temp_file_path,
+      lastActivityAt: Number(row.last_activity_at),
+    };
+    activeUploads.set(uploadId, hydrated);
+    return hydrated;
+  }
+
   // High-speed native WriteStream chunk receiver (supports parallel chunk writes)
   app.put('/api/uploads/:uploadId/chunk', requireAuth, async (req: AuthedRequest, res: Response) => {
     const uploadId = String(req.params.uploadId || '');
-    const session = activeUploads.get(uploadId);
+    const session = loadUploadSession(uploadId);
 
     if (!session) {
       res.status(404).json({ error: 'Upload session not found or expired.' });
@@ -1298,6 +1434,16 @@ export async function createApp(): Promise<Express> {
       await pipeline(req, limiter, writeStream);
 
       session.partBytes.set(partNumber, chunkTotal);
+      db.prepare(
+        `INSERT INTO upload_parts (upload_id, part_number, byte_count)
+         VALUES (?, ?, ?)
+         ON CONFLICT(upload_id, part_number) DO UPDATE SET byte_count = excluded.byte_count`
+      ).run(uploadId, partNumber, chunkTotal);
+      db.prepare('UPDATE upload_sessions SET last_activity_at = ? WHERE upload_id = ?').run(
+        session.lastActivityAt,
+        uploadId
+      );
+
       let totalReceived = 0;
       for (const bytes of session.partBytes.values()) {
         totalReceived += bytes;
@@ -1312,7 +1458,7 @@ export async function createApp(): Promise<Express> {
 
   app.post('/api/uploads/:uploadId/complete', requireAuth, async (req: AuthedRequest, res: Response) => {
     const uploadId = String(req.params.uploadId || '');
-    const session = activeUploads.get(uploadId);
+    const session = loadUploadSession(uploadId);
 
     if (!session) {
       res.status(404).json({ error: 'Upload session not found.' });
@@ -1325,9 +1471,19 @@ export async function createApp(): Promise<Express> {
     }
 
     try {
+      const partRows = db
+        .prepare('SELECT part_number, byte_count FROM upload_parts WHERE upload_id = ?')
+        .all(uploadId) as Array<{ part_number: number; byte_count: number }>;
+
       let totalReceived = 0;
-      for (const bytes of session.partBytes.values()) {
-        totalReceived += bytes;
+      if (partRows.length > 0) {
+        for (const p of partRows) {
+          totalReceived += Number(p.byte_count);
+        }
+      } else {
+        for (const bytes of session.partBytes.values()) {
+          totalReceived += bytes;
+        }
       }
 
       if (session.fileSize > 0 && totalReceived < session.fileSize) {
@@ -1368,6 +1524,8 @@ export async function createApp(): Promise<Express> {
       );
 
       activeUploads.delete(uploadId);
+      db.prepare('DELETE FROM upload_parts WHERE upload_id = ?').run(uploadId);
+      db.prepare('DELETE FROM upload_sessions WHERE upload_id = ?').run(uploadId);
 
       const created = db
         .prepare('SELECT * FROM user_files WHERE id = ?')
@@ -1382,7 +1540,7 @@ export async function createApp(): Promise<Express> {
 
   app.delete('/api/uploads/:uploadId', requireAuth, async (req: AuthedRequest, res: Response) => {
     const uploadId = String(req.params.uploadId || '');
-    const session = activeUploads.get(uploadId);
+    const session = loadUploadSession(uploadId);
 
     if (!session) {
       res.status(204).end();
@@ -1395,6 +1553,8 @@ export async function createApp(): Promise<Express> {
     }
 
     activeUploads.delete(uploadId);
+    db.prepare('DELETE FROM upload_parts WHERE upload_id = ?').run(uploadId);
+    db.prepare('DELETE FROM upload_sessions WHERE upload_id = ?').run(uploadId);
     await fs.promises.unlink(session.tempFilePath).catch(() => undefined);
     res.status(204).end();
   });
@@ -1458,17 +1618,21 @@ export async function createApp(): Promise<Express> {
     setPublicCorsHeaders(res);
 
     try {
-      const wildcard = String(req.params[0] || '');
-      const segments = wildcard
+      const rawPathname = req.url.split('?')[0] || '';
+      const rawRelative = rawPathname.startsWith('/files/')
+        ? rawPathname.slice('/files/'.length)
+        : String(req.params[0] || '');
+
+      const segments = rawRelative
         .split('/')
+        .filter((seg) => seg.length > 0)
         .map((seg) => {
           try {
             return decodeURIComponent(seg);
           } catch {
             return seg;
           }
-        })
-        .filter((seg) => seg.length > 0);
+        });
 
       const hasUnsafeSegment = segments.some(
         (seg) =>
@@ -1531,7 +1695,12 @@ export async function createApp(): Promise<Express> {
           return;
         }
 
-        fs.createReadStream(diskPath, { start, end, highWaterMark: 256 * 1024 }).pipe(res);
+        const rangeStream = fs.createReadStream(diskPath, { start, end, highWaterMark: 256 * 1024 });
+        rangeStream.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.destroy();
+        });
+        rangeStream.pipe(res);
         return;
       }
 
@@ -1541,7 +1710,12 @@ export async function createApp(): Promise<Express> {
         return;
       }
 
-      fs.createReadStream(diskPath, { highWaterMark: 256 * 1024 }).pipe(res);
+      const fullStream = fs.createReadStream(diskPath, { highWaterMark: 256 * 1024 });
+      fullStream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      fullStream.pipe(res);
     } catch (err) {
       console.error('Serve public file error:', err);
       res.status(404).json({ error: 'File unavailable.' });
