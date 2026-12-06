@@ -105,9 +105,9 @@ export function UploadQueueDrawer({
               </div>
 
               {task.status === 'error' ? (
-                <div className="flex items-center gap-1.5 text-xs text-red-600">
-                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">{task.error || 'Upload failed'}</span>
+                <div className="flex items-start gap-1.5 text-xs leading-relaxed text-red-600">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0 break-words">{task.error || 'Upload failed'}</span>
                 </div>
               ) : task.status === 'cancelled' ? (
                 <p className="text-xs text-slate-500">Upload cancelled</p>

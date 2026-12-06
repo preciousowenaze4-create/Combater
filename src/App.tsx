@@ -146,6 +146,7 @@ export default function App() {
     />
   ) : (
     <AuthScreen
+      config={config}
       initialRecoveryTokens={recoveryTokens}
       onRecoveryConsumed={() => setRecoveryTokens(null)}
       onAuthenticated={(authedUser, token) => {

@@ -47,9 +47,37 @@ const { uploadFiles } = genUploader<AssetUploadRouter>({
   },
 });
 
+function extractUploadErrorMessage(err: unknown, fallback: string): string {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && err.trim() ? err.trim() : fallback;
+  }
+
+  const record = err as {
+    message?: unknown;
+    data?: { error?: unknown; message?: unknown };
+    cause?: unknown;
+  };
+
+  if (typeof record.data?.error === 'string' && record.data.error.trim()) {
+    return record.data.error.trim();
+  }
+  if (typeof record.data?.message === 'string' && record.data.message.trim()) {
+    return record.data.message.trim();
+  }
+  if (typeof record.message === 'string' && record.message.trim()) {
+    return record.message.trim();
+  }
+  if (record.cause && record.cause !== err) {
+    return extractUploadErrorMessage(record.cause, fallback);
+  }
+  return fallback;
+}
+
 export async function streamLargeFileUpload(params: {
   file: File;
   bucketId: string;
+  bucketName?: string;
+  bucketSlug?: string;
   folderPath: string;
   authToken?: string;
   storageBackend?: 'disk' | 'uploadthing';
@@ -62,6 +90,8 @@ export async function streamLargeFileUpload(params: {
   const {
     file,
     bucketId,
+    bucketName,
+    bucketSlug,
     folderPath,
     authToken,
     storageBackend = 'disk',
@@ -83,6 +113,8 @@ export async function streamLargeFileUpload(params: {
     return uploadDirectToUploadThing({
       file,
       bucketId,
+      bucketName,
+      bucketSlug,
       folderPath,
       authHeaders,
       onProgress,
@@ -480,14 +512,25 @@ function uploadSingleChunk(params: {
 async function uploadDirectToUploadThing(params: {
   file: File;
   bucketId: string;
+  bucketName?: string;
+  bucketSlug?: string;
   folderPath: string;
   authHeaders: Record<string, string>;
   onProgress: (progress: UploadProgressPayload) => void;
   onPhaseChange?: (phase: 'uploading' | 'finalizing') => void;
   registerAbort: (abortFn: () => void) => void;
 }): Promise<UserFileRecord> {
-  const { file, bucketId, folderPath, authHeaders, onProgress, onPhaseChange, registerAbort } =
-    params;
+  const {
+    file,
+    bucketId,
+    bucketName,
+    bucketSlug,
+    folderPath,
+    authHeaders,
+    onProgress,
+    onPhaseChange,
+    registerAbort,
+  } = params;
 
   const controller = new AbortController();
   let cancelled = false;
@@ -505,16 +548,20 @@ async function uploadDirectToUploadThing(params: {
   const startTime = performance.now();
   const totalBytes = file.size;
 
+  const extraHeaders: Record<string, string> = {
+    ...authHeaders,
+    'x-bucket-id': bucketId,
+    'x-folder-path': folderPath,
+  };
+  if (bucketName) extraHeaders['x-bucket-name'] = bucketName;
+  if (bucketSlug) extraHeaders['x-bucket-slug'] = bucketSlug;
+
   let uploadedResult: Awaited<ReturnType<typeof uploadFiles>>;
   try {
     uploadedResult = await uploadFiles('assetUploader', {
       files: [file],
       signal: controller.signal,
-      headers: {
-        ...authHeaders,
-        'x-bucket-id': bucketId,
-        'x-folder-path': folderPath,
-      },
+      headers: extraHeaders,
       onUploadProgress: ({ loaded }) => {
         const safeLoaded = Math.min(Math.max(Number(loaded || 0), 0), totalBytes);
         const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.1);
@@ -538,11 +585,7 @@ async function uploadDirectToUploadThing(params: {
     ) {
       throw new UploadCancelledError();
     }
-    const msg =
-      err instanceof Error && err.message
-        ? err.message
-        : 'Direct upload to UploadThing failed.';
-    throw new Error(msg);
+    throw new Error(extractUploadErrorMessage(err, 'Direct upload to UploadThing failed.'));
   }
 
   if (cancelled || controller.signal.aborted) {
@@ -565,6 +608,8 @@ async function uploadDirectToUploadThing(params: {
     },
     body: JSON.stringify({
       bucketId,
+      bucketName,
+      bucketSlug,
       folderPath,
       fileName: file.name,
       fileSize: totalBytes,

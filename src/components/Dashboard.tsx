@@ -95,6 +95,9 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragCounterRef = useRef(0);
+  const recentUploadsRef = useRef<Map<string, { record: UserFileRecord; expiresAt: number }>>(
+    new Map()
+  );
 
   const buildAuthHeaders = useCallback(
     (extra?: Record<string, string>) => {
@@ -170,11 +173,35 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
       if (!res.ok) {
         throw new Error(body.error || 'Failed to load files.');
       }
-      const nextFiles = (body.files || []) as UserFileRecord[];
+      const serverFiles = (body.files || []) as UserFileRecord[];
+      const now = Date.now();
+      const extraRecent: UserFileRecord[] = [];
+      for (const [id, entry] of recentUploadsRef.current.entries()) {
+        if (entry.expiresAt <= now) {
+          recentUploadsRef.current.delete(id);
+          continue;
+        }
+        if (
+          !debouncedSearch &&
+          entry.record.bucket_id === activeBucket.id &&
+          entry.record.folder_path === currentFolder &&
+          !serverFiles.some((f) => f.id === entry.record.id)
+        ) {
+          extraRecent.push(entry.record);
+        }
+      }
+      const nextFiles = extraRecent.length > 0 ? [...extraRecent, ...serverFiles] : serverFiles;
+
       setFiles(nextFiles);
       setTotalBytes(Number(body.totalBytes || 0));
       setTotalFiles(Number(body.totalFiles || 0));
-      setSelectedFile((prev) => (prev ? nextFiles.find((f) => f.id === prev.id) || null : null));
+      setSelectedFile((prev) => {
+        if (!prev) return null;
+        const matched = nextFiles.find((f) => f.id === prev.id);
+        if (matched) return matched;
+        const recent = recentUploadsRef.current.get(prev.id);
+        return recent && recent.expiresAt > now ? recent.record : null;
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load files.');
     } finally {
@@ -340,31 +367,29 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
     if (picked.length === 0) return;
 
     const targetBucketId = activeBucket.id;
+    const targetBucketName = activeBucket.name;
+    const targetBucketSlug = activeBucket.slug;
     const targetFolder = currentFolder;
+    const limitLabel = config.maxFileSizeLabel || (config.uploadthingConfigured ? '2 GB' : '6 GB');
+
+    const queuedItems: Array<{ file: File; taskId: string }> = [];
+    const newTasks: UploadTask[] = [];
 
     for (const file of picked) {
       const taskId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
       if (file.size > config.maxFileSizeBytes) {
-        const limitLabel = config.maxFileSizeLabel || (config.uploadthingConfigured ? '2 GB' : '6 GB');
-        setUploadTasks((prev) => [
-          {
-            id: taskId,
-            fileName: file.name,
-            fileSize: file.size,
-            uploadedBytes: 0,
-            progressPct: 0,
-            speedBytesPerSec: 0,
-            status: 'error',
-            error: `Exceeds ${limitLabel} per-file upload limit.`,
-          },
-          ...prev,
-        ]);
-        continue;
-      }
-
-      setUploadTasks((prev) => [
-        {
+        newTasks.push({
+          id: taskId,
+          fileName: file.name,
+          fileSize: file.size,
+          uploadedBytes: 0,
+          progressPct: 0,
+          speedBytesPerSec: 0,
+          status: 'error',
+          error: `Exceeds ${limitLabel} per-file upload limit.`,
+        });
+      } else {
+        newTasks.push({
           id: taskId,
           fileName: file.name,
           fileSize: file.size,
@@ -372,14 +397,24 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
           progressPct: 0,
           speedBytesPerSec: 0,
           status: 'queued',
-        },
-        ...prev,
-      ]);
+        });
+        queuedItems.push({ file, taskId });
+      }
+    }
 
+    if (newTasks.length > 0) {
+      setUploadTasks((prev) => [...newTasks.reverse(), ...prev]);
+    }
+    if (queuedItems.length === 0) return;
+
+    let nextIndex = 0;
+    const uploadSingleItem = async ({ file, taskId }: { file: File; taskId: string }) => {
       try {
         const uploadedRecord = await streamLargeFileUpload({
           file,
           bucketId: targetBucketId,
+          bucketName: targetBucketName,
+          bucketSlug: targetBucketSlug,
           folderPath: targetFolder,
           authToken,
           storageBackend: config.storageBackend,
@@ -424,10 +459,12 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
           )
         );
 
+        recentUploadsRef.current.set(uploadedRecord.id, {
+          record: uploadedRecord,
+          expiresAt: Date.now() + 30_000,
+        });
         setSelectedFile(uploadedRecord);
         setFiles((prev) => [uploadedRecord, ...prev.filter((item) => item.id !== uploadedRecord.id)]);
-        fetchBuckets().catch(() => undefined);
-        fetchFiles().catch(() => undefined);
       } catch (err) {
         if (err instanceof UploadCancelledError) {
           setUploadTasks((prev) =>
@@ -447,7 +484,23 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
           );
         }
       }
-    }
+    };
+
+    const workerCount = Math.min(3, queuedItems.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIndex < queuedItems.length) {
+          const item = queuedItems[nextIndex];
+          nextIndex += 1;
+          if (item) {
+            await uploadSingleItem(item);
+          }
+        }
+      })
+    );
+
+    fetchBuckets().catch(() => undefined);
+    fetchFiles().catch(() => undefined);
   };
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -505,6 +558,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
       setErrorMsg(body.error || 'Failed to delete item.');
       return;
     }
+    recentUploadsRef.current.delete(record.id);
     if (selectedFile?.id === record.id) {
       setSelectedFile(null);
       setMobileDetailsOpen(false);
@@ -759,13 +813,24 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
               </button>
             </div>
 
-            {config.isServerless && !config.uploadthingConfigured && (
-              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-900">
-                Running on Vercel serverless without cloud storage: Vercel limits direct uploads to{' '}
-                <span className="font-mono">/tmp</span> per container. Add{' '}
-                <span className="font-mono">UPLOADTHING_TOKEN</span> in your Vercel Environment
-                Variables for fast, permanent CORS-enabled CDN links.
+            {config.uploadthingError ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-950"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <span>{config.uploadthingError}</span>
               </div>
+            ) : (
+              config.isServerless &&
+              !config.uploadthingConfigured && (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-900">
+                  Running on Vercel serverless without cloud storage: Vercel limits direct uploads to{' '}
+                  <span className="font-mono">/tmp</span> per container. Add{' '}
+                  <span className="font-mono">UPLOADTHING_TOKEN</span> in your Vercel Environment
+                  Variables for fast, permanent CORS-enabled CDN links.
+                </div>
+              )
             )}
 
             {bucketsLoading ? (
@@ -1007,6 +1072,16 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                   </div>
                 </div>
               </div>
+
+              {config.uploadthingError && (
+                <div
+                  role="alert"
+                  className="shrink-0 flex items-start gap-2 border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs leading-relaxed text-amber-950 sm:px-6"
+                >
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                  <span>{config.uploadthingError}</span>
+                </div>
+              )}
 
               {/* Split View: Files + Desktop Inspector */}
               <div className="relative flex flex-1 min-h-0">

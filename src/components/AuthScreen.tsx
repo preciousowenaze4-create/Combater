@@ -11,10 +11,11 @@ import {
   HardDrive,
   KeyRound,
 } from 'lucide-react';
-import type { AuthUser } from '../types';
+import type { AuthUser, RuntimeConfig } from '../types';
 import type { RecoveryTokens } from '../App';
 
 interface AuthScreenProps {
+  config?: RuntimeConfig;
   initialRecoveryTokens?: RecoveryTokens | null;
   onRecoveryConsumed?: () => void;
   onAuthenticated: (user: AuthUser, token: string) => void;
@@ -23,10 +24,13 @@ interface AuthScreenProps {
 type AuthMode = 'signup' | 'signin' | 'forgot' | 'recovery';
 
 export function AuthScreen({
+  config,
   initialRecoveryTokens,
   onRecoveryConsumed,
   onAuthenticated,
 }: AuthScreenProps) {
+  const maxSizeLabel =
+    config?.maxFileSizeLabel || (config?.uploadthingConfigured ? '2 GB' : '6 GB');
   const [mode, setMode] = useState<AuthMode>(() =>
     initialRecoveryTokens ? 'recovery' : 'signup'
   );
@@ -301,7 +305,7 @@ export function AuthScreen({
             </span>
           </div>
           <span className="font-mono text-[11px] font-medium text-slate-500 whitespace-nowrap shrink-0">
-            6 GB Asset Storage
+            {maxSizeLabel} Asset Storage
           </span>
         </div>
       </header>
@@ -314,7 +318,7 @@ export function AuthScreen({
                 Built-In Large File Storage · Public Direct Links
               </p>
               <h1 className="text-3xl font-semibold tracking-tight text-slate-900 [text-wrap:balance]">
-                Create storage buckets, upload files up to 6 GB, and share live public links.
+                Create storage buckets, upload files up to {maxSizeLabel}, and share live public links.
               </h1>
               <p className="text-sm leading-relaxed text-slate-600">
                 Upload 3D models, audio, images, archives, or any file format. Every asset gets a

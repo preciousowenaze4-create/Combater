@@ -97,36 +97,179 @@ function parseRequestedUploadThingSize(raw: string): {
   return chosen;
 }
 
+export function normalizeAndValidateUploadThingToken(rawValue: string): {
+  token: string;
+  configured: boolean;
+  appId: string;
+  error: string;
+} {
+  let cleaned = String(rawValue || '').trim();
+  if (!cleaned) {
+    return { token: '', configured: false, appId: '', error: '' };
+  }
+
+  const stripOuterWrappers = (val: string) =>
+    val.trim().replace(/^[`'"\s]+|[`'"\s]+$/g, '').trim();
+
+  cleaned = stripOuterWrappers(cleaned);
+  cleaned = cleaned.replace(/^UPLOADTHING_TOKEN\s*=\s*/i, '');
+  cleaned = stripOuterWrappers(cleaned);
+  cleaned = cleaned.replace(/^Bearer\s+/i, '');
+  cleaned = stripOuterWrappers(cleaned);
+
+  if (!cleaned) {
+    return { token: '', configured: false, appId: '', error: '' };
+  }
+
+  const validateParsedPayload = (
+    parsed: unknown,
+    canonicalBase64: string
+  ): {
+    token: string;
+    configured: boolean;
+    appId: string;
+    error: string;
+  } => {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        token: '',
+        configured: false,
+        appId: '',
+        error:
+          'Invalid UPLOADTHING_TOKEN format. Open UploadThing Dashboard -> API Keys, copy the v7 Token (base64 encoded JSON starting with eyJ...), and paste it without quotes.',
+      };
+    }
+
+    const record = parsed as Record<string, unknown>;
+    const apiKey = typeof record.apiKey === 'string' ? record.apiKey.trim() : '';
+    const appId = typeof record.appId === 'string' ? record.appId.trim() : '';
+    const regions = Array.isArray(record.regions)
+      ? record.regions.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+
+    if (!apiKey.startsWith('sk_')) {
+      return {
+        token: '',
+        configured: false,
+        appId: '',
+        error:
+          'Invalid UPLOADTHING_TOKEN: missing a valid apiKey. Copy the full v7 token from UploadThing Dashboard -> API Keys.',
+      };
+    }
+
+    if (!appId) {
+      return {
+        token: '',
+        configured: false,
+        appId: '',
+        error:
+          'Invalid UPLOADTHING_TOKEN: missing appId. Copy the full v7 token from UploadThing Dashboard -> API Keys.',
+      };
+    }
+
+    if (regions.length === 0) {
+      return {
+        token: '',
+        configured: false,
+        appId: '',
+        error:
+          'Invalid UPLOADTHING_TOKEN: missing regions array. Copy the full v7 token from UploadThing Dashboard -> API Keys.',
+      };
+    }
+
+    return {
+      token: canonicalBase64,
+      configured: true,
+      appId,
+      error: '',
+    };
+  };
+
+  // Support raw JSON pasted directly into the environment variable
+  if (cleaned.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(cleaned);
+      const canonical = Buffer.from(cleaned, 'utf8').toString('base64');
+      return validateParsedPayload(parsed, canonical);
+    } catch {
+      return {
+        token: '',
+        configured: false,
+        appId: '',
+        error:
+          'Invalid UPLOADTHING_TOKEN JSON. Copy the full v7 token from UploadThing Dashboard -> API Keys.',
+      };
+    }
+  }
+
+  // Catch legacy v6 sk_live_ / sk_test_ API keys before passing them to the v7 SDK
+  if (/^sk_/i.test(cleaned)) {
+    return {
+      token: '',
+      configured: false,
+      appId: '',
+      error:
+        "UPLOADTHING_TOKEN starts with 'sk_...' (legacy v6 secret key). UploadThing v7 requires the base64 Token (starts with 'eyJ...') from Dashboard -> API Keys.",
+    };
+  }
+
+  // Normalize URL-safe base64, strip internal line breaks/spaces, and restore '=' padding
+  const base64Standard = cleaned
+    .replace(/\s+/g, '')
+    .replace(/-/g, '+')
+    .replace(/_/g, '/');
+  const padRemainder = base64Standard.length % 4;
+  const paddedBase64 =
+    padRemainder === 0 ? base64Standard : base64Standard + '='.repeat(4 - padRemainder);
+
+  try {
+    const decodedJsonText = Buffer.from(paddedBase64, 'base64').toString('utf8').trim();
+    if (!decodedJsonText.startsWith('{')) {
+      return {
+        token: '',
+        configured: false,
+        appId: '',
+        error:
+          "Invalid UPLOADTHING_TOKEN. Paste ONLY the base64 token value (starting with 'eyJ...') from UploadThing Dashboard -> API Keys, without 'UPLOADTHING_TOKEN=' or quotes.",
+      };
+    }
+    const parsed = JSON.parse(decodedJsonText);
+    const canonical = Buffer.from(decodedJsonText, 'utf8').toString('base64');
+    return validateParsedPayload(parsed, canonical);
+  } catch {
+    return {
+      token: '',
+      configured: false,
+      appId: '',
+      error:
+        "Invalid UPLOADTHING_TOKEN. Paste ONLY the base64 token value (starting with 'eyJ...') from UploadThing Dashboard -> API Keys, without 'UPLOADTHING_TOKEN=' or quotes.",
+    };
+  }
+}
+
 function resolveUploadThingConfig(): {
   token: string;
   configured: boolean;
   appId: string;
+  error: string;
   maxFileSize: ValidUploadThingFileSize;
   maxFileSizeBytes: number;
   maxFileSizeLabel: string;
 } {
-  const token = stripQuotesAndSpace(process.env.UPLOADTHING_TOKEN || '');
-  let appId = '';
-
-  if (token) {
-    try {
-      const decoded = JSON.parse(Buffer.from(token, 'base64').toString('utf8')) as {
-        appId?: unknown;
-      };
-      if (typeof decoded?.appId === 'string' && /^[a-z0-9_-]{3,64}$/i.test(decoded.appId)) {
-        appId = decoded.appId;
-      }
-    } catch {
-      // Non-base64 token format; utapi.getFileUrls will be used instead
-    }
+  const validated = normalizeAndValidateUploadThingToken(process.env.UPLOADTHING_TOKEN || '');
+  if (validated.configured && validated.token) {
+    process.env.UPLOADTHING_TOKEN = validated.token;
+  } else if (validated.error) {
+    console.warn(`[UploadThing] ${validated.error}`);
   }
 
   const tier = parseRequestedUploadThingSize(process.env.UPLOADTHING_MAX_FILE_SIZE || '2GB');
 
   return {
-    token,
-    configured: Boolean(token),
-    appId,
+    token: validated.token,
+    configured: validated.configured,
+    appId: validated.appId,
+    error: validated.error,
     maxFileSize: tier.size,
     maxFileSizeBytes: tier.bytes,
     maxFileSizeLabel: tier.label,
@@ -137,6 +280,7 @@ const {
   token: UPLOADTHING_TOKEN,
   configured: isUploadThingConfigured,
   appId: UT_APP_ID,
+  error: UPLOADTHING_CONFIG_ERROR,
   maxFileSize: UT_MAX_FILE_SIZE,
   maxFileSizeBytes: UT_MAX_FILE_SIZE_BYTES,
   maxFileSizeLabel: UT_MAX_FILE_SIZE_LABEL,
@@ -727,11 +871,74 @@ function serializeFileRow(req: Request, row: DbFileRow) {
   };
 }
 
-const syncedUploadThingUsers = new Set<string>();
+const lastUploadThingSyncAt = new Map<string, number>();
 
 function getUserUploadThingCustomIdPrefix(userId: string): string {
   const userHash = crypto.createHash('sha256').update(userId).digest('hex').slice(0, 8);
   return `av_${userHash}:`;
+}
+
+function buildUploadThingCustomId(userId: string, bucketSlug: string): string {
+  const prefix = getUserUploadThingCustomIdPrefix(userId);
+  const safeSlug = sanitizeBucketSlug(bucketSlug).replace(/:/g, '-').slice(0, 28);
+  const uniqueSuffix = crypto.randomBytes(4).toString('hex');
+  return `${prefix}${safeSlug}:${uniqueSuffix}`;
+}
+
+function parseBucketSlugFromCustomId(customId: string, prefix: string): string {
+  const remainder = customId.slice(prefix.length);
+  const parts = remainder.split(':');
+  // Legacy format was av_<hash>:<uuid> (1 part without extra colon)
+  if (parts.length < 2 || !parts[0]) {
+    return '';
+  }
+  return sanitizeBucketSlug(parts[0]);
+}
+
+function formatBucketDisplayName(slug: string): string {
+  if (!slug || slug === 'cloud-storage') return 'Cloud Storage';
+  const words = slug.split(/[-_]+/).filter(Boolean);
+  if (words.length === 0) return 'Cloud Storage';
+  return words
+    .map((w, idx) => (idx === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w))
+    .join(' ')
+    .slice(0, 60);
+}
+
+function ensureUserBucketForRequest(
+  userId: string,
+  bucketId: string,
+  bucketNameHint?: string,
+  bucketSlugHint?: string
+): { id: string; slug: string; name: string } | undefined {
+  if (!bucketId || bucketId.length > 128) return undefined;
+  const existing = db
+    .prepare('SELECT id, slug, name FROM user_buckets WHERE id = ? AND user_id = ?')
+    .get(bucketId, userId) as unknown as { id: string; slug: string; name: string } | undefined;
+
+  if (existing) return existing;
+  if (!IS_VERCEL) return undefined;
+
+  // On ephemeral Vercel containers, recreate the user's bucket row when passed from UI state
+  const rawName = String(bucketNameHint || bucketSlugHint || '').trim();
+  if (!rawName) return undefined;
+
+  const safeName = rawName.slice(0, 60);
+  let safeSlug = sanitizeBucketSlug(bucketSlugHint || safeName);
+  const slugConflict = db
+    .prepare('SELECT id FROM user_buckets WHERE user_id = ? AND slug = ?')
+    .get(userId, safeSlug) as unknown as { id: string } | undefined;
+  if (slugConflict) {
+    safeSlug = `${safeSlug.slice(0, 52)}-${crypto.randomBytes(2).toString('hex')}`;
+  }
+
+  db.prepare(
+    'INSERT OR IGNORE INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(bucketId, userId, safeName, safeSlug, new Date().toISOString());
+
+  return db
+    .prepare('SELECT id, slug, name FROM user_buckets WHERE id = ? AND user_id = ?')
+    .get(bucketId, userId) as unknown as { id: string; slug: string; name: string } | undefined;
 }
 
 const f = createUploadthing();
@@ -751,7 +958,8 @@ export const uploadRouter = {
       if (!isUploadThingConfigured) {
         throw new UploadThingError({
           code: 'INTERNAL_SERVER_ERROR',
-          message: 'UploadThing storage is not configured on the server.',
+          message:
+            UPLOADTHING_CONFIG_ERROR || 'UploadThing storage is not configured on the server.',
         });
       }
 
@@ -764,10 +972,24 @@ export const uploadRouter = {
       }
 
       const bucketIdHeader = req.headers['x-bucket-id'];
-      const bucketId = String(Array.isArray(bucketIdHeader) ? bucketIdHeader[0] : bucketIdHeader || '').trim();
-      const bucket = db
-        .prepare('SELECT id, slug FROM user_buckets WHERE id = ? AND user_id = ?')
-        .get(bucketId, user.id) as unknown as { id: string; slug: string } | undefined;
+      const bucketNameHeader = req.headers['x-bucket-name'];
+      const bucketSlugHeader = req.headers['x-bucket-slug'];
+      const bucketId = String(
+        Array.isArray(bucketIdHeader) ? bucketIdHeader[0] : bucketIdHeader || ''
+      ).trim();
+      const bucketNameHint = String(
+        Array.isArray(bucketNameHeader) ? bucketNameHeader[0] : bucketNameHeader || ''
+      ).trim();
+      const bucketSlugHint = String(
+        Array.isArray(bucketSlugHeader) ? bucketSlugHeader[0] : bucketSlugHeader || ''
+      ).trim();
+
+      const bucket = ensureUserBucketForRequest(
+        user.id,
+        bucketId,
+        bucketNameHint,
+        bucketSlugHint
+      );
 
       if (!bucket) {
         throw new UploadThingError({
@@ -779,7 +1001,6 @@ export const uploadRouter = {
       const folderHeader = req.headers['x-folder-path'];
       const rawFolder = String(Array.isArray(folderHeader) ? folderHeader[0] : folderHeader || '');
       const folderPath = sanitizeFolderPath(rawFolder);
-      const userPrefix = getUserUploadThingCustomIdPrefix(user.id);
 
       return {
         userId: user.id,
@@ -788,7 +1009,7 @@ export const uploadRouter = {
         folderPath,
         [UTFiles]: files.map((file) => ({
           ...file,
-          customId: `${userPrefix}${crypto.randomUUID()}`,
+          customId: buildUploadThingCustomId(user.id, bucket.slug),
         })),
       };
     })
@@ -813,31 +1034,64 @@ async function deleteUploadThingFiles(fileKeys: string | string[]): Promise<void
   }
 }
 
-async function syncUserUploadThingAssetsIfEmpty(userId: string): Promise<void> {
-  if (!utapi || syncedUploadThingUsers.has(userId)) return;
-  syncedUploadThingUsers.add(userId);
+async function syncUserUploadThingAssets(userId: string): Promise<void> {
+  if (!utapi) return;
+
+  const existingCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM user_files WHERE user_id = ?')
+    .get(userId) as unknown as { cnt: number } | undefined;
+  const existingCount = Number(existingCountRow?.cnt || 0);
+
+  const now = Date.now();
+  const lastSync = lastUploadThingSyncAt.get(userId) || 0;
+  // On Vercel serverless, merge peer container changes with a short 4s cooldown; locally only sync when DB is empty
+  if (existingCount > 0 && (!IS_VERCEL || now - lastSync < 4000)) {
+    return;
+  }
+  lastUploadThingSyncAt.set(userId, now);
 
   try {
-    const existingCountRow = db
-      .prepare('SELECT COUNT(*) AS cnt FROM user_files WHERE user_id = ?')
-      .get(userId) as unknown as { cnt: number } | undefined;
-
-    if (Number(existingCountRow?.cnt || 0) > 0) {
-      return;
-    }
-
     const listResult = await utapi.listFiles({ limit: 100 });
     const prefix = getUserUploadThingCustomIdPrefix(userId);
-    const userFiles = (listResult.files || []).filter(
-      (f) => f && f.status === 'Uploaded' && typeof f.customId === 'string' && f.customId.startsWith(prefix)
+    const userRemoteFiles = (listResult.files || []).filter(
+      (file) =>
+        file &&
+        file.status === 'Uploaded' &&
+        typeof file.customId === 'string' &&
+        file.customId.startsWith(prefix)
     );
 
-    if (userFiles.length === 0) return;
+    const existingUtRows = db
+      .prepare(
+        "SELECT id, ut_file_key, created_at FROM user_files WHERE user_id = ? AND storage_backend = 'uploadthing' AND ut_file_key != ''"
+      )
+      .all(userId) as unknown as Array<{ id: string; ut_file_key: string; created_at: string }>;
 
-    let urlMap = new Map<string, string>();
+    const existingKeySet = new Set(existingUtRows.map((r) => r.ut_file_key));
+    const remoteKeySet = new Set(userRemoteFiles.map((f) => f.key));
+
+    // Prune UploadThing records removed on another Vercel container (only when full list returned and record is >30s old)
+    if (!listResult.hasMore) {
+      for (const localRow of existingUtRows) {
+        if (!remoteKeySet.has(localRow.ut_file_key)) {
+          const createdMs = Date.parse(localRow.created_at);
+          if (!Number.isNaN(createdMs) && now - createdMs > 30_000) {
+            db.prepare('DELETE FROM user_files WHERE id = ? AND user_id = ?').run(
+              localRow.id,
+              userId
+            );
+          }
+        }
+      }
+    }
+
+    const missingRemoteFiles = userRemoteFiles.filter((f) => !existingKeySet.has(f.key));
+    if (missingRemoteFiles.length === 0) return;
+
+    const urlMap = new Map<string, string>();
     if (!UT_APP_ID) {
       try {
-        const urlsRes = await utapi.getFileUrls(userFiles.map((f) => f.key));
+        const urlsRes = await utapi.getFileUrls(missingRemoteFiles.map((f) => f.key));
         for (const item of urlsRes.data || []) {
           if (item.key && item.url) {
             urlMap.set(item.key, item.url);
@@ -848,24 +1102,43 @@ async function syncUserUploadThingAssetsIfEmpty(userId: string): Promise<void> {
       }
     }
 
-    let bucket = db
-      .prepare('SELECT * FROM user_buckets WHERE user_id = ? ORDER BY created_at ASC LIMIT 1')
-      .get(userId) as unknown as DbBucketRow | undefined;
+    const resolveOrCreateBucketForSlug = (slugHint: string): DbBucketRow => {
+      if (slugHint) {
+        const matched = db
+          .prepare('SELECT * FROM user_buckets WHERE user_id = ? AND slug = ?')
+          .get(userId, slugHint) as unknown as DbBucketRow | undefined;
+        if (matched) return matched;
 
-    if (!bucket) {
+        const bucketId = crypto.randomUUID();
+        const createdAt = new Date().toISOString();
+        const displayName = formatBucketDisplayName(slugHint);
+        db.prepare(
+          'INSERT OR IGNORE INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
+        ).run(bucketId, userId, displayName, slugHint, createdAt);
+        const created = db
+          .prepare('SELECT * FROM user_buckets WHERE user_id = ? AND slug = ?')
+          .get(userId, slugHint) as unknown as DbBucketRow | undefined;
+        if (created) return created;
+      }
+
+      const firstBucket = db
+        .prepare('SELECT * FROM user_buckets WHERE user_id = ? ORDER BY created_at ASC LIMIT 1')
+        .get(userId) as unknown as DbBucketRow | undefined;
+      if (firstBucket) return firstBucket;
+
       const bucketId = crypto.randomUUID();
       const createdAt = new Date().toISOString();
       db.prepare(
         'INSERT INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
       ).run(bucketId, userId, 'Cloud Storage', 'cloud-storage', createdAt);
-      bucket = {
+      return {
         id: bucketId,
         user_id: userId,
         name: 'Cloud Storage',
         slug: 'cloud-storage',
         created_at: createdAt,
       };
-    }
+    };
 
     const insertStmt = db.prepare(
       `INSERT INTO user_files
@@ -873,7 +1146,9 @@ async function syncUserUploadThingAssetsIfEmpty(userId: string): Promise<void> {
        VALUES (?, ?, ?, ?, '', ?, ?, ?, 0, ?, 'uploadthing', ?, ?)`
     );
 
-    for (const remoteFile of userFiles) {
+    for (const remoteFile of missingRemoteFiles) {
+      const slugHint = parseBucketSlugFromCustomId(remoteFile.customId || '', prefix);
+      const bucket = resolveOrCreateBucketForSlug(slugHint);
       const displayName = sanitizeFileName(remoteFile.name);
       const storageKey = [userId, bucket.slug, displayName].join('/');
       const cdnUrl = UT_APP_ID
@@ -1028,6 +1303,23 @@ export async function createApp(): Promise<Express> {
   });
 
   if (isUploadThingConfigured) {
+    app.use('/api/uploadthing', (req: Request, _res: Response, next: NextFunction) => {
+      // Ensure reverse proxy headers are single values and JSON content-type is clean for UploadThing's SDK
+      const rawProto = req.headers['x-forwarded-proto'];
+      if (typeof rawProto === 'string' && rawProto.includes(',')) {
+        req.headers['x-forwarded-proto'] = rawProto.split(',')[0].trim();
+      }
+      const rawHost = req.headers['x-forwarded-host'];
+      if (typeof rawHost === 'string' && rawHost.includes(',')) {
+        req.headers['x-forwarded-host'] = rawHost.split(',')[0].trim();
+      }
+      if ('body' in req && typeof req.headers['content-type'] === 'string') {
+        if (req.headers['content-type'].toLowerCase().startsWith('application/json')) {
+          req.headers['content-type'] = 'application/json';
+        }
+      }
+      next();
+    });
     app.use(
       '/api/uploadthing',
       createRouteHandler({
@@ -1041,7 +1333,9 @@ export async function createApp(): Promise<Express> {
   } else {
     app.use('/api/uploadthing', (_req: Request, res: Response) => {
       res.status(503).json({
-        error: 'UploadThing storage is not configured. Set UPLOADTHING_TOKEN in Secrets or Vercel.',
+        error:
+          UPLOADTHING_CONFIG_ERROR ||
+          'UploadThing storage is not configured. Set UPLOADTHING_TOKEN in Secrets or Vercel.',
       });
     });
   }
@@ -1050,6 +1344,7 @@ export async function createApp(): Promise<Express> {
     res.json({
       supabaseConfigured: isSupabaseConfigured,
       uploadthingConfigured: isUploadThingConfigured,
+      uploadthingError: UPLOADTHING_CONFIG_ERROR || undefined,
       maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
       maxFileSizeLabel: MAX_FILE_SIZE_LABEL,
       chunkSizeBytes: CHUNK_SIZE_BYTES,
@@ -1440,6 +1735,8 @@ export async function createApp(): Promise<Express> {
   app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
+      const userEmail = req.user!.email;
+      const userDisplayName = req.user!.displayName;
       const currentPassword = String(req.body?.currentPassword || '');
       const newPassword = String(req.body?.newPassword || '');
       const confirmPassword = String(req.body?.confirmPassword || '');
@@ -1457,13 +1754,57 @@ export async function createApp(): Promise<Express> {
         .prepare('SELECT * FROM app_users WHERE id = ?')
         .get(userId) as unknown as DbUserRow | undefined;
 
-      if (!localUser || !verifyPassword(currentPassword, localUser.password_hash)) {
+      let verified = Boolean(localUser && verifyPassword(currentPassword, localUser.password_hash));
+
+      if (supabaseAuthClient && userEmail) {
+        const { data: signInData, error: signInError } =
+          await supabaseAuthClient.auth.signInWithPassword({
+            email: userEmail,
+            password: currentPassword,
+          });
+
+        if (signInData?.session?.access_token) {
+          verified = true;
+          const scopedClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+            auth: { persistSession: false, autoRefreshToken: false },
+            global: { headers: { Authorization: `Bearer ${signInData.session.access_token}` } },
+          });
+          await scopedClient.auth.setSession({
+            access_token: signInData.session.access_token,
+            refresh_token: signInData.session.refresh_token || signInData.session.access_token,
+          }).catch(() => undefined);
+          const { error: updateErr } = await scopedClient.auth.updateUser({
+            password: newPassword,
+          });
+          if (updateErr) {
+            res.status(400).json({ error: updateErr.message });
+            return;
+          }
+        } else if (!verified) {
+          if (signInError && !/invalid login credentials/i.test(signInError.message)) {
+            res.status(401).json({ error: signInError.message });
+            return;
+          }
+        }
+      }
+
+      if (!verified) {
         res.status(401).json({ error: 'Current password is incorrect.' });
         return;
       }
 
       const newHash = hashPassword(newPassword);
-      db.prepare('UPDATE app_users SET password_hash = ? WHERE id = ?').run(newHash, userId);
+      db.prepare(
+        `INSERT OR REPLACE INTO app_users (id, email, display_name, password_hash, created_at)
+         VALUES (?, ?, ?, ?, COALESCE((SELECT created_at FROM app_users WHERE id = ?), ?))`
+      ).run(
+        userId,
+        userEmail,
+        userDisplayName,
+        newHash,
+        userId,
+        new Date().toISOString()
+      );
 
       res.json({ message: 'Password updated successfully.' });
     } catch (err) {
@@ -1491,7 +1832,7 @@ export async function createApp(): Promise<Express> {
   app.get('/api/buckets', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
-      await syncUserUploadThingAssetsIfEmpty(userId);
+      await syncUserUploadThingAssets(userId);
       const buckets = db
         .prepare('SELECT * FROM user_buckets WHERE user_id = ? ORDER BY created_at DESC')
         .all(userId) as unknown as DbBucketRow[];
@@ -1619,7 +1960,7 @@ export async function createApp(): Promise<Express> {
   app.get('/api/files', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
-      await syncUserUploadThingAssetsIfEmpty(userId);
+      await syncUserUploadThingAssets(userId);
       const bucketId = String(req.query.bucketId || '').trim();
       const folderPath = sanitizeFolderPath(String(req.query.folder || ''));
       const search = String(req.query.search || '').trim();
@@ -1773,12 +2114,17 @@ export async function createApp(): Promise<Express> {
   app.post('/api/uploads/uploadthing/complete', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       if (!isUploadThingConfigured) {
-        res.status(503).json({ error: 'UploadThing storage is not configured on the server.' });
+        res.status(503).json({
+          error:
+            UPLOADTHING_CONFIG_ERROR || 'UploadThing storage is not configured on the server.',
+        });
         return;
       }
 
       const userId = req.user!.id;
       const bucketId = String(req.body?.bucketId || '').trim();
+      const bucketNameHint = String(req.body?.bucketName || '').trim();
+      const bucketSlugHint = String(req.body?.bucketSlug || '').trim();
       const rawName = String(req.body?.fileName || '');
       const folderPath = sanitizeFolderPath(String(req.body?.folderPath || ''));
       const clientMime = String(req.body?.mimeType || '');
@@ -1786,9 +2132,12 @@ export async function createApp(): Promise<Express> {
       const fileKey = String(req.body?.fileKey || '').trim();
       const rawUfsUrl = String(req.body?.ufsUrl || '').trim();
 
-      const bucket = db
-        .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
-        .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+      const bucket = ensureUserBucketForRequest(
+        userId,
+        bucketId,
+        bucketNameHint,
+        bucketSlugHint
+      );
 
       if (!bucket) {
         res.status(400).json({ error: 'Please create or select a storage bucket first.' });
@@ -2346,13 +2695,33 @@ export async function createApp(): Promise<Express> {
 
       const serialized = serializeFileRow(req, target);
       if (target.storage_backend === 'uploadthing' && isTrustedUploadThingUrl(serialized.public_url)) {
-        const checkRes = await fetch(serialized.public_url, {
-          method: 'HEAD',
-          redirect: 'follow',
-        });
+        let checkStatus = 0;
+        let isLive = false;
 
-        if (checkRes.ok) {
-          res.json({ live: true, status: checkRes.status });
+        try {
+          const checkRes = await fetch(serialized.public_url, {
+            method: 'HEAD',
+            redirect: 'follow',
+          });
+          checkStatus = checkRes.status;
+          isLive = checkRes.ok;
+
+          if (!isLive && (checkRes.status === 405 || checkRes.status === 403)) {
+            const rangeRes = await fetch(serialized.public_url, {
+              method: 'GET',
+              headers: { Range: 'bytes=0-0' },
+              redirect: 'follow',
+            });
+            checkStatus = rangeRes.status;
+            isLive = rangeRes.ok || rangeRes.status === 206;
+            await rangeRes.body?.cancel().catch(() => undefined);
+          }
+        } catch {
+          // Fall back to UploadThing SDK check below
+        }
+
+        if (isLive) {
+          res.json({ live: true, status: checkStatus || 200 });
           return;
         }
 
@@ -2364,7 +2733,7 @@ export async function createApp(): Promise<Express> {
           }
         }
 
-        res.json({ live: false, status: checkRes.status });
+        res.json({ live: false, status: checkStatus });
         return;
       }
 

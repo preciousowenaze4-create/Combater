@@ -32,6 +32,7 @@ export interface UserFileRecord {
 export interface RuntimeConfig {
   supabaseConfigured: boolean;
   uploadthingConfigured?: boolean;
+  uploadthingError?: string;
   maxFileSizeBytes: number;
   maxFileSizeLabel?: string;
   chunkSizeBytes: number;
