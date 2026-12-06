@@ -23,11 +23,12 @@ import {
 
 interface FileDetailsPanelProps {
   file: UserFileRecord | null;
+  authToken?: string;
   onClose: () => void;
   onDelete: (file: UserFileRecord) => Promise<void>;
 }
 
-export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelProps) {
+export function FileDetailsPanel({ file, authToken, onClose, onDelete }: FileDetailsPanelProps) {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -35,8 +36,34 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
   const [urlStatus, setUrlStatus] = useState<'idle' | 'checking' | 'live' | 'error'>('idle');
 
   const directUrl = file ? resolvePublicFileUrl(file) : '';
+  const isGitHubHosted = Boolean(
+    file && (file.storage_backend === 'github' || directUrl.startsWith('https://github.com/'))
+  );
   const isPrivatePreviewHost =
-    typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
+    typeof window !== 'undefined' &&
+    window.location.hostname.startsWith('ais-dev-') &&
+    !isGitHubHosted;
+
+  const checkLiveUrl = async (targetFile: UserFileRecord, targetUrl: string): Promise<boolean> => {
+    const external =
+      targetFile.storage_backend === 'github' || targetUrl.startsWith('https://github.com/');
+    if (external) {
+      const headers: Record<string, string> = {};
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      const res = await fetch(`/api/files/${encodeURIComponent(targetFile.id)}/verify`, {
+        credentials: 'include',
+        headers,
+      });
+      if (!res.ok) return false;
+      const body = (await res.json().catch(() => ({}))) as { live?: boolean };
+      return Boolean(body.live);
+    }
+
+    const res = await fetch(targetUrl, { method: 'HEAD', credentials: 'include' });
+    return res.ok;
+  };
 
   useEffect(() => {
     setCopiedUrl(false);
@@ -51,9 +78,9 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
 
     let active = true;
     setUrlStatus('checking');
-    fetch(directUrl, { method: 'HEAD', credentials: 'include' })
-      .then((res) => {
-        if (active) setUrlStatus(res.ok ? 'live' : 'error');
+    checkLiveUrl(file, directUrl)
+      .then((live) => {
+        if (active) setUrlStatus(live ? 'live' : 'error');
       })
       .catch(() => {
         if (active) setUrlStatus('error');
@@ -62,7 +89,7 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
     return () => {
       active = false;
     };
-  }, [file?.id, directUrl]);
+  }, [file?.id, directUrl, authToken]);
 
   if (!file) {
     return (
@@ -105,8 +132,8 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
   const handleVerifyLiveUrl = async () => {
     setUrlStatus('checking');
     try {
-      const res = await fetch(directUrl, { method: 'HEAD', credentials: 'include' });
-      setUrlStatus(res.ok ? 'live' : 'error');
+      const live = await checkLiveUrl(file, directUrl);
+      setUrlStatus(live ? 'live' : 'error');
     } catch {
       setUrlStatus('error');
     }
@@ -221,7 +248,9 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
               {urlStatus === 'checking'
                 ? 'Checking...'
                 : urlStatus === 'live'
-                  ? 'Verified live (CORS OK)'
+                  ? isGitHubHosted
+                    ? 'Verified live'
+                    : 'Verified live (CORS OK)'
                   : urlStatus === 'error'
                     ? 'Check failed — retry'
                     : 'Test live URL'}
@@ -292,6 +321,12 @@ export function FileDetailsPanel({ file, onClose, onDelete }: FileDetailsPanelPr
             <span className="text-slate-500">Directory</span>
             <span className="font-mono text-slate-800">/{file.folder_path || 'root'}</span>
           </div>
+          {isGitHubHosted && (
+            <div className="flex items-center justify-between py-2.5">
+              <span className="text-slate-500">Storage Host</span>
+              <span className="font-mono text-slate-800">GitHub Release V1.0</span>
+            </div>
+          )}
           <div className="flex items-center justify-between py-2.5">
             <span className="text-slate-500">Uploaded</span>
             <span className="font-mono text-slate-800">{formatDate(file.created_at)}</span>

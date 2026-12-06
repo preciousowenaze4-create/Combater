@@ -346,6 +346,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
       const taskId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
       if (file.size > config.maxFileSizeBytes) {
+        const limitLabel = config.githubConfigured ? '2 GB' : '6 GB';
         setUploadTasks((prev) => [
           {
             id: taskId,
@@ -355,7 +356,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
             progressPct: 0,
             speedBytesPerSec: 0,
             status: 'error',
-            error: 'Exceeds 6 GB per-file upload limit.',
+            error: `Exceeds ${limitLabel} per-file upload limit.`,
           },
           ...prev,
         ]);
@@ -381,6 +382,8 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
           bucketId: targetBucketId,
           folderPath: targetFolder,
           authToken,
+          directThresholdBytes: config.chunkSizeBytes,
+          sequentialChunks: Boolean(config.isServerless),
           registerAbort: (abortFn) => {
             setUploadTasks((prev) =>
               prev.map((t) => (t.id === taskId ? { ...t, abort: abortFn } : t))
@@ -755,9 +758,14 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
               </button>
             </div>
 
-            {config.isServerless && (
+            {config.isServerless && !config.githubConfigured && (
               <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-900">
-                Running on Vercel serverless: Vercel uses temporary <span className="font-mono">/tmp</span> disk per container, so uploaded files can expire across serverless restarts. For permanent 6 GB file hosting and 24/7 links, deploy on a persistent Node host (Railway, Render, Fly.io, or VPS).
+                Running on Vercel serverless without external storage: Vercel uses temporary{' '}
+                <span className="font-mono">/tmp</span> disk per container. Add{' '}
+                <span className="font-mono">GITHUB_TOKEN</span>,{' '}
+                <span className="font-mono">GITHUB_OWNER</span>, and{' '}
+                <span className="font-mono">GITHUB_REPO</span> in Secrets for permanent GitHub
+                Release asset URLs.
               </div>
             )}
 
@@ -777,7 +785,8 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                 </h2>
                 <p className="mx-auto mt-1.5 max-w-sm text-xs leading-relaxed text-slate-500">
                   Create a storage bucket first (for example <span className="font-mono text-slate-700">City online</span> or{' '}
-                  <span className="font-mono text-slate-700">Game Assets</span>). Once created, upload any files up to 6 GB and copy their permanent URLs.
+                  <span className="font-mono text-slate-700">Game Assets</span>). Once created, upload any files up to{' '}
+                  {config.githubConfigured ? '2 GB' : '6 GB'} and copy their permanent URLs.
                 </p>
                 <button
                   type="button"
@@ -834,7 +843,10 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                           </p>
                           <p className="mt-0.5 font-mono text-[11px] text-slate-500">
                             {bucket.file_count} {bucket.file_count === 1 ? 'file' : 'files'} ·{' '}
-                            {formatBytes(bucket.total_bytes)} · Direct URLs
+                            {formatBytes(bucket.total_bytes)} ·{' '}
+                            {config.githubConfigured
+                              ? `Release ${config.githubReleaseTag || 'V1.0'}`
+                              : 'Direct URLs'}
                           </p>
                         </div>
                       </div>
@@ -1054,7 +1066,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                       <p className="mx-auto mt-1.5 max-w-sm text-xs leading-relaxed text-slate-500">
                         {debouncedSearch
                           ? 'Try another search term or clear your filter.'
-                          : 'Upload 3D models (.glb, .fbx, .obj), audio (.mp3, .wav, .ogg), archives, videos, or any file from small KB assets up to 6 GB.'}
+                          : `Upload 3D models (.glb, .fbx, .obj), audio (.mp3, .wav, .ogg), archives, videos, or any file from small KB assets up to ${config.githubConfigured ? '2 GB' : '6 GB'}.`}
                       </p>
 
                       {!debouncedSearch && (
@@ -1084,15 +1096,23 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
 
                           <div className="mt-6 grid grid-cols-3 divide-x divide-slate-200 rounded-xl border border-slate-200 bg-slate-50/70 py-3 text-center">
                             <div className="px-2">
-                              <p className="font-mono text-xs font-semibold text-slate-900">6 GB</p>
+                              <p className="font-mono text-xs font-semibold text-slate-900">
+                                {config.githubConfigured ? '2 GB' : '6 GB'}
+                              </p>
                               <p className="mt-0.5 text-[11px] text-slate-500">Max file</p>
                             </div>
                             <div className="px-2">
-                              <p className="font-mono text-xs font-semibold text-slate-900">Fast</p>
-                              <p className="mt-0.5 text-[11px] text-slate-500">Parallel upload</p>
+                              <p className="font-mono text-xs font-semibold text-slate-900">
+                                {config.githubConfigured ? 'Release' : 'Fast'}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-slate-500">
+                                {config.githubConfigured
+                                  ? config.githubReleaseTag || 'V1.0'
+                                  : 'Parallel upload'}
+                              </p>
                             </div>
                             <div className="px-2">
-                              <p className="font-mono text-xs font-semibold text-slate-900">CORS *</p>
+                              <p className="font-mono text-xs font-semibold text-slate-900">CDN</p>
                               <p className="mt-0.5 text-[11px] text-slate-500">Direct URL</p>
                             </div>
                           </div>
@@ -1196,6 +1216,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                 >
                   <FileDetailsPanel
                     file={selectedFile}
+                    authToken={authToken}
                     onClose={() => setSelectedFile(null)}
                     onDelete={handleDeleteRecord}
                   />
@@ -1337,8 +1358,18 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                 </div>
                 <div className="flex items-center justify-between py-3">
                   <span className="text-slate-500">Max Upload Size</span>
-                  <span className="font-mono font-semibold text-slate-900">6.00 GB / file</span>
+                  <span className="font-mono font-semibold text-slate-900">
+                    {config.githubConfigured ? '2.00 GB / file' : '6.00 GB / file'}
+                  </span>
                 </div>
+                {config.githubConfigured && (
+                  <div className="flex items-center justify-between py-3">
+                    <span className="text-slate-500">Release Storage</span>
+                    <span className="font-mono font-semibold text-slate-900">
+                      GitHub Release {config.githubReleaseTag || 'V1.0'}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <button
@@ -1514,6 +1545,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
             <div className="flex-1 min-h-0 overflow-hidden">
               <FileDetailsPanel
                 file={selectedFile}
+                authToken={authToken}
                 onClose={() => setMobileDetailsOpen(false)}
                 onDelete={handleDeleteRecord}
               />

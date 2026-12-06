@@ -32,12 +32,23 @@ export async function streamLargeFileUpload(params: {
   bucketId: string;
   folderPath: string;
   authToken?: string;
+  directThresholdBytes?: number;
+  sequentialChunks?: boolean;
   onProgress: (progress: UploadProgressPayload) => void;
   onPhaseChange?: (phase: 'uploading' | 'finalizing') => void;
   registerAbort: (abortFn: () => void) => void;
 }): Promise<UserFileRecord> {
-  const { file, bucketId, folderPath, authToken, onProgress, onPhaseChange, registerAbort } =
-    params;
+  const {
+    file,
+    bucketId,
+    folderPath,
+    authToken,
+    directThresholdBytes,
+    sequentialChunks,
+    onProgress,
+    onPhaseChange,
+    registerAbort,
+  } = params;
 
   let cancelled = false;
   const activeXhrs = new Set<XMLHttpRequest>();
@@ -65,6 +76,22 @@ export async function streamLargeFileUpload(params: {
     }
   };
   registerAbort(abortFn);
+
+  // Fast single-request upload when file fits within one chunk payload
+  if (file.size > 0 && directThresholdBytes && file.size <= directThresholdBytes) {
+    onPhaseChange?.('uploading');
+    return uploadDirectSingleRequest({
+      file,
+      bucketId,
+      folderPath,
+      authHeaders,
+      onProgress,
+      onPhaseChange,
+      registerXhr: (xhr) => activeXhrs.add(xhr),
+      unregisterXhr: (xhr) => activeXhrs.delete(xhr),
+      isCancelled: () => cancelled,
+    });
+  }
 
   const initRes = await fetch('/api/uploads/init', {
     method: 'POST',
@@ -134,8 +161,8 @@ export async function streamLargeFileUpload(params: {
     });
   };
 
-  // Run 4 parallel chunk workers for rapid multi-GB uploads
-  const concurrency = Math.min(4, jobs.length);
+  // Run 4 parallel chunk workers on persistent hosts, or 1 sequential stream on serverless
+  const concurrency = sequentialChunks ? 1 : Math.min(4, jobs.length);
   const runWorker = async () => {
     while (true) {
       if (cancelled) throw new UploadCancelledError();
@@ -193,6 +220,114 @@ export async function streamLargeFileUpload(params: {
   });
 
   return completeData.file;
+}
+
+function uploadDirectSingleRequest(params: {
+  file: File;
+  bucketId: string;
+  folderPath: string;
+  authHeaders: Record<string, string>;
+  onProgress: (progress: UploadProgressPayload) => void;
+  onPhaseChange?: (phase: 'uploading' | 'finalizing') => void;
+  registerXhr: (xhr: XMLHttpRequest) => void;
+  unregisterXhr: (xhr: XMLHttpRequest) => void;
+  isCancelled: () => boolean;
+}): Promise<UserFileRecord> {
+  const {
+    file,
+    bucketId,
+    folderPath,
+    authHeaders,
+    onProgress,
+    onPhaseChange,
+    registerXhr,
+    unregisterXhr,
+    isCancelled,
+  } = params;
+
+  const totalBytes = file.size;
+  const startTime = performance.now();
+  const query = new URLSearchParams({
+    bucketId,
+    fileName: file.name,
+    folderPath,
+    mimeType: file.type || 'application/octet-stream',
+  });
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    registerXhr(xhr);
+
+    xhr.open('POST', `/api/uploads/direct?${query.toString()}`, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'AssetVault');
+    if (authHeaders.Authorization) {
+      xhr.setRequestHeader('Authorization', authHeaders.Authorization);
+    }
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        const uploadedBytes = Math.min(event.loaded, totalBytes);
+        const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.1);
+        const progressPct = totalBytes > 0 ? Math.min((uploadedBytes / totalBytes) * 100, 95) : 95;
+        onProgress({
+          uploadedBytes,
+          fileSize: totalBytes,
+          progressPct,
+          speedBytesPerSec: uploadedBytes / elapsedSec,
+        });
+      }
+    };
+
+    xhr.upload.onload = () => {
+      onPhaseChange?.('finalizing');
+    };
+
+    xhr.onload = () => {
+      unregisterXhr(xhr);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const parsed = JSON.parse(xhr.responseText) as { file: UserFileRecord };
+          const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.1);
+          onProgress({
+            uploadedBytes: totalBytes,
+            fileSize: totalBytes,
+            progressPct: 100,
+            speedBytesPerSec: totalBytes / elapsedSec,
+          });
+          resolve(parsed.file);
+        } catch {
+          reject(new Error('Invalid server response after upload.'));
+        }
+      } else {
+        let message = `Upload failed (HTTP ${xhr.status})`;
+        try {
+          const parsed = JSON.parse(xhr.responseText);
+          if (parsed?.error) message = parsed.error;
+        } catch {
+          // Ignore non-JSON
+        }
+        reject(new Error(message));
+      }
+    };
+
+    xhr.onerror = () => {
+      unregisterXhr(xhr);
+      if (isCancelled()) {
+        reject(new UploadCancelledError());
+      } else {
+        reject(new Error('Network error during upload.'));
+      }
+    };
+
+    xhr.onabort = () => {
+      unregisterXhr(xhr);
+      reject(new UploadCancelledError());
+    };
+
+    xhr.send(file);
+  });
 }
 
 async function uploadChunkWithRetry(params: {

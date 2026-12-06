@@ -91,7 +91,10 @@ export function resolvePublicFileUrl(file: Pick<UserFileRecord, 'public_url' | '
       parsed.hostname === '127.0.0.1' ||
       parsed.hostname === '0.0.0.0';
 
-    if ((urlIsLocal && !isLocalBrowser) || (window.location.protocol === 'https:' && parsed.protocol === 'http:' && !urlIsLocal)) {
+    if (
+      (urlIsLocal && !isLocalBrowser) ||
+      (window.location.protocol === 'https:' && parsed.protocol === 'http:' && urlIsLocal)
+    ) {
       return `${currentOrigin}${parsed.pathname}${parsed.search}`;
     }
     return parsed.toString();
