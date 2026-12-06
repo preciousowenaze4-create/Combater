@@ -25,17 +25,17 @@ export interface UserFileRecord {
   size_bytes: number;
   is_folder: boolean;
   public_url: string;
-  storage_backend: 'disk' | 'github';
+  storage_backend: 'disk' | 'uploadthing';
   created_at: string;
 }
 
 export interface RuntimeConfig {
   supabaseConfigured: boolean;
-  githubConfigured?: boolean;
-  githubReleaseTag?: string;
+  uploadthingConfigured?: boolean;
   maxFileSizeBytes: number;
+  maxFileSizeLabel?: string;
   chunkSizeBytes: number;
-  storageBackend: 'disk' | 'github';
+  storageBackend: 'disk' | 'uploadthing';
   isServerless?: boolean;
 }
 

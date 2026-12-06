@@ -5,10 +5,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { Readable, Transform } from 'node:stream';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { createClient } from '@supabase/supabase-js';
+import { createRouteHandler, createUploadthing, UTFiles } from 'uploadthing/express';
+import { UTApi, UploadThingError } from 'uploadthing/server';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_VERCEL = Boolean(process.env.VERCEL);
@@ -16,54 +18,136 @@ const CHUNK_SIZE_BYTES = IS_VERCEL ? Math.floor(3.5 * 1024 * 1024) : 8 * 1024 * 
 const MAX_CHUNK_PAYLOAD_BYTES = IS_VERCEL ? 4.4 * 1024 * 1024 : 16 * 1024 * 1024;
 const SESSION_COOKIE_NAME = 'av_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const GITHUB_RELEASE_TAG = 'V1.0';
 
 function stripQuotesAndSpace(val: string): string {
   return val.trim().replace(/^['"]+|['"]+$/g, '').trim();
 }
 
-function resolveGitHubCredentials(): { token: string; owner: string; repo: string } {
-  const token = stripQuotesAndSpace(process.env.GITHUB_TOKEN || '');
-  let owner = stripQuotesAndSpace(process.env.GITHUB_OWNER || '');
-  let repo = stripQuotesAndSpace(process.env.GITHUB_REPO || '');
+type ValidUploadThingFileSize =
+  | '1MB'
+  | '2MB'
+  | '4MB'
+  | '8MB'
+  | '16MB'
+  | '32MB'
+  | '64MB'
+  | '128MB'
+  | '256MB'
+  | '512MB'
+  | '1024MB'
+  | '1GB'
+  | '2GB'
+  | '4GB'
+  | '8GB'
+  | '16GB'
+  | '32GB'
+  | '64GB';
 
-  const parseGitHubPath = (raw: string): string[] => {
-    const cleaned = raw
-      .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
-      .replace(/^github\.com\//i, '')
-      .replace(/\.git$/i, '')
-      .replace(/^\/+|\/+$/g, '');
-    return cleaned.split('/').filter(Boolean);
-  };
+const UPLOADTHING_SIZE_TIERS: Array<{
+  size: ValidUploadThingFileSize;
+  bytes: number;
+  label: string;
+}> = [
+  { size: '1MB', bytes: 1 * 1024 * 1024, label: '1 MB' },
+  { size: '2MB', bytes: 2 * 1024 * 1024, label: '2 MB' },
+  { size: '4MB', bytes: 4 * 1024 * 1024, label: '4 MB' },
+  { size: '8MB', bytes: 8 * 1024 * 1024, label: '8 MB' },
+  { size: '16MB', bytes: 16 * 1024 * 1024, label: '16 MB' },
+  { size: '32MB', bytes: 32 * 1024 * 1024, label: '32 MB' },
+  { size: '64MB', bytes: 64 * 1024 * 1024, label: '64 MB' },
+  { size: '128MB', bytes: 128 * 1024 * 1024, label: '128 MB' },
+  { size: '256MB', bytes: 256 * 1024 * 1024, label: '256 MB' },
+  { size: '512MB', bytes: 512 * 1024 * 1024, label: '512 MB' },
+  { size: '1GB', bytes: 1 * 1024 * 1024 * 1024, label: '1 GB' },
+  { size: '2GB', bytes: 2 * 1024 * 1024 * 1024, label: '2 GB' },
+  { size: '4GB', bytes: 4 * 1024 * 1024 * 1024, label: '4 GB' },
+  { size: '8GB', bytes: 8 * 1024 * 1024 * 1024, label: '8 GB' },
+  { size: '16GB', bytes: 16 * 1024 * 1024 * 1024, label: '16 GB' },
+  { size: '32GB', bytes: 32 * 1024 * 1024 * 1024, label: '32 GB' },
+  { size: '64GB', bytes: 64 * 1024 * 1024 * 1024, label: '64 GB' },
+];
 
-  if (owner.includes('/') || owner.includes('github.com')) {
-    const parts = parseGitHubPath(owner);
-    if (parts.length >= 1) owner = parts[0];
-    if (!repo && parts.length >= 2) repo = parts[1];
+function parseRequestedUploadThingSize(raw: string): {
+  size: ValidUploadThingFileSize;
+  bytes: number;
+  label: string;
+} {
+  const cleaned = stripQuotesAndSpace(raw).toUpperCase().replace(/\s+/g, '');
+  const defaultTier = UPLOADTHING_SIZE_TIERS.find((t) => t.size === '2GB')!;
+  if (!cleaned) return defaultTier;
+
+  const exact = UPLOADTHING_SIZE_TIERS.find((t) => t.size === cleaned);
+  if (exact) return exact;
+
+  const match = cleaned.match(/^(\d+(?:\.\d+)?)(MB|GB)$/);
+  if (!match) return defaultTier;
+
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return defaultTier;
+
+  const multiplier = match[2] === 'GB' ? 1024 * 1024 * 1024 : 1024 * 1024;
+  const requestedBytes = Math.floor(num * multiplier);
+
+  let chosen = UPLOADTHING_SIZE_TIERS[0];
+  for (const tier of UPLOADTHING_SIZE_TIERS) {
+    if (tier.bytes <= requestedBytes) {
+      chosen = tier;
+    }
   }
+  return chosen;
+}
 
-  if (repo.includes('/') || repo.includes('github.com')) {
-    const parts = parseGitHubPath(repo);
-    if (parts.length >= 2) {
-      if (!owner) owner = parts[0];
-      repo = parts[1];
-    } else if (parts.length === 1) {
-      repo = parts[0];
+function resolveUploadThingConfig(): {
+  token: string;
+  configured: boolean;
+  appId: string;
+  maxFileSize: ValidUploadThingFileSize;
+  maxFileSizeBytes: number;
+  maxFileSizeLabel: string;
+} {
+  const token = stripQuotesAndSpace(process.env.UPLOADTHING_TOKEN || '');
+  let appId = '';
+
+  if (token) {
+    try {
+      const decoded = JSON.parse(Buffer.from(token, 'base64').toString('utf8')) as {
+        appId?: unknown;
+      };
+      if (typeof decoded?.appId === 'string' && /^[a-z0-9_-]{3,64}$/i.test(decoded.appId)) {
+        appId = decoded.appId;
+      }
+    } catch {
+      // Non-base64 token format; utapi.getFileUrls will be used instead
     }
   }
 
-  return { token, owner, repo };
+  const tier = parseRequestedUploadThingSize(process.env.UPLOADTHING_MAX_FILE_SIZE || '2GB');
+
+  return {
+    token,
+    configured: Boolean(token),
+    appId,
+    maxFileSize: tier.size,
+    maxFileSizeBytes: tier.bytes,
+    maxFileSizeLabel: tier.label,
+  };
 }
 
 const {
-  token: GITHUB_TOKEN,
-  owner: GITHUB_OWNER,
-  repo: GITHUB_REPO,
-} = resolveGitHubCredentials();
-const isGitHubConfigured = Boolean(GITHUB_TOKEN && GITHUB_OWNER && GITHUB_REPO);
-const MAX_FILE_SIZE_BYTES = isGitHubConfigured
-  ? 2 * 1024 * 1024 * 1024 // 2 GiB GitHub Release asset limit
+  token: UPLOADTHING_TOKEN,
+  configured: isUploadThingConfigured,
+  appId: UT_APP_ID,
+  maxFileSize: UT_MAX_FILE_SIZE,
+  maxFileSizeBytes: UT_MAX_FILE_SIZE_BYTES,
+  maxFileSizeLabel: UT_MAX_FILE_SIZE_LABEL,
+} = resolveUploadThingConfig();
+
+const utapi = isUploadThingConfigured ? new UTApi({ token: UPLOADTHING_TOKEN }) : null;
+
+const MAX_FILE_SIZE_BYTES = isUploadThingConfigured
+  ? UT_MAX_FILE_SIZE_BYTES
   : 6 * 1024 * 1024 * 1024; // 6 GB local disk limit
+const MAX_FILE_SIZE_LABEL = isUploadThingConfigured ? UT_MAX_FILE_SIZE_LABEL : '6 GB';
 
 function normalizeSupabaseUrl(raw: string): string {
   const cleaned = stripQuotesAndSpace(raw);
@@ -179,7 +263,7 @@ db.exec(`
     is_folder INTEGER NOT NULL DEFAULT 0,
     public_url TEXT NOT NULL DEFAULT '',
     storage_backend TEXT NOT NULL DEFAULT 'disk',
-    github_asset_id TEXT NOT NULL DEFAULT '',
+    ut_file_key TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
 
@@ -220,7 +304,7 @@ try {
   // Column already exists
 }
 try {
-  db.exec(`ALTER TABLE user_files ADD COLUMN github_asset_id TEXT NOT NULL DEFAULT ''`);
+  db.exec(`ALTER TABLE user_files ADD COLUMN ut_file_key TEXT NOT NULL DEFAULT ''`);
 } catch {
   // Column already exists
 }
@@ -276,7 +360,7 @@ interface DbFileRow {
   is_folder: number;
   public_url: string;
   storage_backend: string;
-  github_asset_id: string;
+  ut_file_key: string;
   created_at: string;
 }
 
@@ -600,12 +684,28 @@ function buildPublicFileUrl(req: Request, storageKey: string): string {
   return `${base}/files/${encodedPath}`;
 }
 
+function isTrustedUploadThingUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'ufs.sh' ||
+      host.endsWith('.ufs.sh') ||
+      host === 'utfs.io' ||
+      host.endsWith('.utfs.io') ||
+      host === 'uploadthing.com' ||
+      host.endsWith('.uploadthing.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function serializeFileRow(req: Request, row: DbFileRow) {
   const isFolder = Boolean(row.is_folder);
-  const hasExternalUrl =
-    row.storage_backend === 'github' ||
-    row.public_url.startsWith('https://github.com/') ||
-    row.public_url.startsWith('https://objects.githubusercontent.com/');
+  const isUploadThing = row.storage_backend === 'uploadthing' || isTrustedUploadThingUrl(row.public_url);
 
   return {
     id: row.id,
@@ -619,283 +719,103 @@ function serializeFileRow(req: Request, row: DbFileRow) {
     is_folder: isFolder,
     public_url: isFolder
       ? ''
-      : hasExternalUrl && row.public_url
+      : isUploadThing && isTrustedUploadThingUrl(row.public_url)
         ? row.public_url
         : buildPublicFileUrl(req, row.storage_key),
-    storage_backend: row.storage_backend === 'github' ? ('github' as const) : ('disk' as const),
+    storage_backend: isUploadThing ? ('uploadthing' as const) : ('disk' as const),
     created_at: row.created_at,
   };
 }
 
-interface GitHubReleaseInfo {
-  id: number;
-  uploadBaseUrl: string;
-}
+const syncedUploadThingUsers = new Set<string>();
 
-interface GitHubReleaseApiPayload {
-  id: number;
-  upload_url?: string;
-}
-
-interface GitHubAssetApiPayload {
-  id: number;
-  name: string;
-  size: number;
-  content_type?: string;
-  browser_download_url?: string;
-  created_at?: string;
-}
-
-let cachedReleaseInfo: GitHubReleaseInfo | null = null;
-let releaseInitPromise: Promise<GitHubReleaseInfo> | null = null;
-const syncedGitHubUsers = new Set<string>();
-
-function getGitHubApiHeaders(extra?: Record<string, string>): Record<string, string> {
-  return {
-    Accept: 'application/vnd.github+json',
-    Authorization: `Bearer ${GITHUB_TOKEN}`,
-    'User-Agent': 'AssetVault-Storage',
-    'X-GitHub-Api-Version': '2022-11-28',
-    ...extra,
-  };
-}
-
-function getUserGitHubTagPrefix(userId: string): string {
+function getUserUploadThingCustomIdPrefix(userId: string): string {
   const userHash = crypto.createHash('sha256').update(userId).digest('hex').slice(0, 8);
-  return `av_${userHash}_`;
+  return `av_${userHash}:`;
 }
 
-function buildGitHubAssetName(userId: string, originalSafeName: string): string {
-  const rawExt = path.extname(originalSafeName);
-  const ext = rawExt.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 24);
-  const stemRaw = path.basename(originalSafeName, rawExt);
-  const cleanStem =
-    stemRaw
-      .replace(/[^a-zA-Z0-9_-]+/g, '_')
-      .replace(/^_+|_+$/g, '')
-      .slice(0, 64) || 'asset';
-  const rand = crypto.randomBytes(4).toString('hex');
-  return `${getUserGitHubTagPrefix(userId)}${rand}_${cleanStem}${ext}`;
-}
+const f = createUploadthing();
 
-function extractOriginalNameFromAsset(assetName: string, prefix: string): string {
-  if (!assetName.startsWith(prefix)) return assetName;
-  const remainder = assetName.slice(prefix.length);
-  const sepIdx = remainder.indexOf('_');
-  if (sepIdx > 0 && sepIdx < remainder.length - 1) {
-    return remainder.slice(sepIdx + 1);
-  }
-  return remainder || assetName;
-}
-
-function formatGitHubError(status: number, bodyText: string, fallback: string): string {
-  try {
-    const parsed = JSON.parse(bodyText) as { message?: string; errors?: Array<{ code?: string }> };
-    if (status === 401 || status === 403) {
-      return 'GitHub credentials were rejected or lack Contents/Releases write permission on the target repository.';
-    }
-    if (status === 404) {
-      return `GitHub repository "${GITHUB_OWNER}/${GITHUB_REPO}" was not found or token lacks access.`;
-    }
-    if (parsed?.message) {
-      return `GitHub API (${status}): ${parsed.message}`;
-    }
-  } catch {
-    // Ignore non-JSON error body
-  }
-  return `${fallback} (HTTP ${status})`;
-}
-
-async function fetchOrCreateGitHubRelease(): Promise<GitHubReleaseInfo> {
-  if (!isGitHubConfigured) {
-    throw new Error('GitHub storage credentials are not configured on the server.');
-  }
-
-  const owner = encodeURIComponent(GITHUB_OWNER);
-  const repo = encodeURIComponent(GITHUB_REPO);
-  const tag = encodeURIComponent(GITHUB_RELEASE_TAG);
-
-  const parseReleasePayload = (payload: GitHubReleaseApiPayload): GitHubReleaseInfo => {
-    const strippedUploadUrl = (payload.upload_url || '').replace(/\{[^}]*\}/g, '');
-    return {
-      id: payload.id,
-      uploadBaseUrl:
-        strippedUploadUrl || `https://uploads.github.com/repos/${owner}/${repo}/releases/${payload.id}/assets`,
-    };
-  };
-
-  const getUrl = `https://api.github.com/repos/${owner}/${repo}/releases/tags/${tag}`;
-  const getRes = await fetch(getUrl, { headers: getGitHubApiHeaders() });
-
-  if (getRes.ok) {
-    const payload = (await getRes.json()) as GitHubReleaseApiPayload;
-    return parseReleasePayload(payload);
-  }
-
-  if (getRes.status !== 404) {
-    const errText = await getRes.text().catch(() => '');
-    throw new Error(formatGitHubError(getRes.status, errText, 'Unable to read GitHub Release'));
-  }
-
-  const createRelease = async () =>
-    fetch(`https://api.github.com/repos/${owner}/${repo}/releases`, {
-      method: 'POST',
-      headers: getGitHubApiHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        tag_name: GITHUB_RELEASE_TAG,
-        name: GITHUB_RELEASE_TAG,
-        body: 'AssetVault hosted release assets',
-        draft: false,
-        prerelease: false,
-      }),
-    });
-
-  let createRes = await createRelease();
-  if (createRes.ok) {
-    const payload = (await createRes.json()) as GitHubReleaseApiPayload;
-    return parseReleasePayload(payload);
-  }
-
-  // Handle race condition or brand-new empty repository (0 commits -> 422)
-  if (createRes.status === 422) {
-    const retryGet = await fetch(getUrl, { headers: getGitHubApiHeaders() });
-    if (retryGet.ok) {
-      const payload = (await retryGet.json()) as GitHubReleaseApiPayload;
-      return parseReleasePayload(payload);
-    }
-
-    const branchesRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/branches`, {
-      headers: getGitHubApiHeaders(),
-    });
-    if (branchesRes.ok) {
-      const branches = (await branchesRes.json()) as unknown[];
-      if (Array.isArray(branches) && branches.length === 0) {
-        const initRes = await fetch(
-          `https://api.github.com/repos/${owner}/${repo}/contents/README.md`,
-          {
-            method: 'PUT',
-            headers: getGitHubApiHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({
-              message: 'Initialize AssetVault release repository',
-              content: Buffer.from('# AssetVault Storage\nHosted release assets.\n', 'utf8').toString(
-                'base64'
-              ),
-            }),
-          }
-        );
-        if (initRes.ok) {
-          createRes = await createRelease();
-          if (createRes.ok) {
-            const payload = (await createRes.json()) as GitHubReleaseApiPayload;
-            return parseReleasePayload(payload);
-          }
-        }
+export const uploadRouter = {
+  assetUploader: f(
+    {
+      blob: {
+        maxFileSize: UT_MAX_FILE_SIZE,
+        maxFileCount: 10,
+        acl: 'public-read',
+      },
+    },
+    { awaitServerData: false }
+  )
+    .middleware(async ({ req, files }) => {
+      if (!isUploadThingConfigured) {
+        throw new UploadThingError({
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'UploadThing storage is not configured on the server.',
+        });
       }
-    }
-  }
 
-  const createErrText = await createRes.text().catch(() => '');
-  throw new Error(
-    formatGitHubError(createRes.status, createErrText, `Unable to create GitHub Release ${GITHUB_RELEASE_TAG}`)
-  );
-}
+      const user = await resolveRequestUser(req);
+      if (!user) {
+        throw new UploadThingError({
+          code: 'FORBIDDEN',
+          message: 'Please sign in to upload files.',
+        });
+      }
 
-async function ensureGitHubRelease(forceRefresh = false): Promise<GitHubReleaseInfo> {
-  if (!forceRefresh && cachedReleaseInfo) {
-    return cachedReleaseInfo;
-  }
-  if (!forceRefresh && releaseInitPromise) {
-    return releaseInitPromise;
-  }
-  releaseInitPromise = fetchOrCreateGitHubRelease()
-    .then((info) => {
-      cachedReleaseInfo = info;
-      return info;
-    })
-    .finally(() => {
-      releaseInitPromise = null;
-    });
-  return releaseInitPromise;
-}
+      const bucketIdHeader = req.headers['x-bucket-id'];
+      const bucketId = String(Array.isArray(bucketIdHeader) ? bucketIdHeader[0] : bucketIdHeader || '').trim();
+      const bucket = db
+        .prepare('SELECT id, slug FROM user_buckets WHERE id = ? AND user_id = ?')
+        .get(bucketId, user.id) as unknown as { id: string; slug: string } | undefined;
 
-async function uploadToGitHubRelease(params: {
-  userId: string;
-  fileName: string;
-  mimeType: string;
-  contentLength: number;
-  createBody: () => Buffer | ReadableStream<Uint8Array>;
-}): Promise<{ assetId: string; assetName: string; browserDownloadUrl: string }> {
-  if (params.contentLength <= 0) {
-    throw new Error('GitHub Releases requires non-empty files (at least 1 byte).');
-  }
+      if (!bucket) {
+        throw new UploadThingError({
+          code: 'BAD_REQUEST',
+          message: 'Please create or select a storage bucket first.',
+        });
+      }
 
-  const assetName = buildGitHubAssetName(params.userId, params.fileName);
-  const owner = encodeURIComponent(GITHUB_OWNER);
-  const repo = encodeURIComponent(GITHUB_REPO);
-  const tag = encodeURIComponent(GITHUB_RELEASE_TAG);
+      const folderHeader = req.headers['x-folder-path'];
+      const rawFolder = String(Array.isArray(folderHeader) ? folderHeader[0] : folderHeader || '');
+      const folderPath = sanitizeFolderPath(rawFolder);
+      const userPrefix = getUserUploadThingCustomIdPrefix(user.id);
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const release = await ensureGitHubRelease(attempt > 0);
-    const uploadUrl = `${release.uploadBaseUrl}?name=${encodeURIComponent(assetName)}`;
-    const body = params.createBody();
-    const requestInit: RequestInit & { duplex?: 'half' } = {
-      method: 'POST',
-      headers: getGitHubApiHeaders({
-        'Content-Type': params.mimeType || 'application/octet-stream',
-        'Content-Length': String(params.contentLength),
-      }),
-      body: body as BodyInit,
-      duplex: 'half',
-    };
-
-    const uploadRes = await fetch(uploadUrl, requestInit);
-    if (uploadRes.ok) {
-      const data = (await uploadRes.json()) as GitHubAssetApiPayload;
-      const resolvedName = data.name || assetName;
-      const browserDownloadUrl =
-        data.browser_download_url ||
-        `https://github.com/${owner}/${repo}/releases/download/${tag}/${encodeURIComponent(resolvedName)}`;
       return {
-        assetId: String(data.id),
-        assetName: resolvedName,
-        browserDownloadUrl,
+        userId: user.id,
+        bucketId: bucket.id,
+        bucketSlug: bucket.slug,
+        folderPath,
+        [UTFiles]: files.map((file) => ({
+          ...file,
+          customId: `${userPrefix}${crypto.randomUUID()}`,
+        })),
       };
-    }
+    })
+    .onUploadComplete(() => {
+      // Metadata & CDN URLs are persisted synchronously via POST /api/uploads/uploadthing/complete
+    }),
+};
 
-    if (uploadRes.status === 404 && attempt === 0) {
-      cachedReleaseInfo = null;
-      continue;
-    }
+export type AssetUploadRouter = typeof uploadRouter;
 
-    const errText = await uploadRes.text().catch(() => '');
-    throw new Error(
-      formatGitHubError(uploadRes.status, errText, 'Failed to upload asset to GitHub Release')
-    );
-  }
+async function deleteUploadThingFiles(fileKeys: string | string[]): Promise<void> {
+  if (!utapi) return;
+  const keys = (Array.isArray(fileKeys) ? fileKeys : [fileKeys])
+    .map((k) => k.trim())
+    .filter((k) => k.length > 0);
+  if (keys.length === 0) return;
 
-  throw new Error('Failed to upload asset to GitHub Release.');
-}
-
-async function deleteGitHubAsset(assetId: string): Promise<void> {
-  if (!isGitHubConfigured || !assetId) return;
-  const owner = encodeURIComponent(GITHUB_OWNER);
-  const repo = encodeURIComponent(GITHUB_REPO);
   try {
-    await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/releases/assets/${encodeURIComponent(assetId)}`,
-      {
-        method: 'DELETE',
-        headers: getGitHubApiHeaders(),
-      }
-    );
+    await utapi.deleteFiles(keys);
   } catch {
     // Best-effort remote cleanup
   }
 }
 
-async function syncUserGitHubAssetsIfEmpty(userId: string): Promise<void> {
-  if (!isGitHubConfigured || syncedGitHubUsers.has(userId)) return;
-  syncedGitHubUsers.add(userId);
+async function syncUserUploadThingAssetsIfEmpty(userId: string): Promise<void> {
+  if (!utapi || syncedUploadThingUsers.has(userId)) return;
+  syncedUploadThingUsers.add(userId);
 
   try {
     const existingCountRow = db
@@ -906,24 +826,27 @@ async function syncUserGitHubAssetsIfEmpty(userId: string): Promise<void> {
       return;
     }
 
-    const release = await ensureGitHubRelease();
-    const owner = encodeURIComponent(GITHUB_OWNER);
-    const repo = encodeURIComponent(GITHUB_REPO);
-    const prefix = getUserGitHubTagPrefix(userId);
-
-    const assetsRes = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/releases/${release.id}/assets?per_page=100`,
-      { headers: getGitHubApiHeaders() }
+    const listResult = await utapi.listFiles({ limit: 100 });
+    const prefix = getUserUploadThingCustomIdPrefix(userId);
+    const userFiles = (listResult.files || []).filter(
+      (f) => f && f.status === 'Uploaded' && typeof f.customId === 'string' && f.customId.startsWith(prefix)
     );
-    if (!assetsRes.ok) return;
 
-    const assets = (await assetsRes.json()) as GitHubAssetApiPayload[];
-    if (!Array.isArray(assets)) return;
+    if (userFiles.length === 0) return;
 
-    const userAssets = assets.filter(
-      (a) => a && typeof a.name === 'string' && a.name.startsWith(prefix) && a.browser_download_url
-    );
-    if (userAssets.length === 0) return;
+    let urlMap = new Map<string, string>();
+    if (!UT_APP_ID) {
+      try {
+        const urlsRes = await utapi.getFileUrls(userFiles.map((f) => f.key));
+        for (const item of urlsRes.data || []) {
+          if (item.key && item.url) {
+            urlMap.set(item.key, item.url);
+          }
+        }
+      } catch {
+        // Fallback if URL lookup fails
+      }
+    }
 
     let bucket = db
       .prepare('SELECT * FROM user_buckets WHERE user_id = ? ORDER BY created_at ASC LIMIT 1')
@@ -934,36 +857,42 @@ async function syncUserGitHubAssetsIfEmpty(userId: string): Promise<void> {
       const createdAt = new Date().toISOString();
       db.prepare(
         'INSERT INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
-      ).run(bucketId, userId, 'GitHub Releases', 'github-releases', createdAt);
+      ).run(bucketId, userId, 'Cloud Storage', 'cloud-storage', createdAt);
       bucket = {
         id: bucketId,
         user_id: userId,
-        name: 'GitHub Releases',
-        slug: 'github-releases',
+        name: 'Cloud Storage',
+        slug: 'cloud-storage',
         created_at: createdAt,
       };
     }
 
     const insertStmt = db.prepare(
       `INSERT INTO user_files
-        (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, github_asset_id, created_at)
-       VALUES (?, ?, ?, ?, '', ?, ?, ?, 0, ?, 'github', ?, ?)`
+        (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, ut_file_key, created_at)
+       VALUES (?, ?, ?, ?, '', ?, ?, ?, 0, ?, 'uploadthing', ?, ?)`
     );
 
-    for (const asset of userAssets) {
-      const displayName = extractOriginalNameFromAsset(asset.name, prefix);
-      const storageKey = [userId, bucket.slug, asset.name].join('/');
+    for (const remoteFile of userFiles) {
+      const displayName = sanitizeFileName(remoteFile.name);
+      const storageKey = [userId, bucket.slug, displayName].join('/');
+      const cdnUrl = UT_APP_ID
+        ? `https://${UT_APP_ID}.ufs.sh/f/${encodeURIComponent(remoteFile.key)}`
+        : urlMap.get(remoteFile.key) || `https://utfs.io/f/${encodeURIComponent(remoteFile.key)}`;
+
       insertStmt.run(
         crypto.randomUUID(),
         userId,
         bucket.id,
         displayName,
         storageKey,
-        inferMimeType(displayName, asset.content_type),
-        Number(asset.size || 0),
-        asset.browser_download_url || '',
-        String(asset.id),
-        asset.created_at || new Date().toISOString()
+        inferMimeType(displayName),
+        Number(remoteFile.size || 0),
+        cdnUrl,
+        remoteFile.key,
+        remoteFile.uploadedAt
+          ? new Date(remoteFile.uploadedAt).toISOString()
+          : new Date().toISOString()
       );
     }
   } catch {
@@ -1088,6 +1017,8 @@ export async function createApp(): Promise<Express> {
 
   app.use('/api', (req, res, next) => {
     if (
+      req.path === '/uploadthing' ||
+      req.path.startsWith('/uploadthing/') ||
       req.path === '/uploads/direct' ||
       (req.path.startsWith('/uploads/') && req.path.endsWith('/chunk'))
     ) {
@@ -1096,14 +1027,33 @@ export async function createApp(): Promise<Express> {
     express.json({ limit: '1mb' })(req, res, next);
   });
 
+  if (isUploadThingConfigured) {
+    app.use(
+      '/api/uploadthing',
+      createRouteHandler({
+        router: uploadRouter,
+        config: {
+          token: UPLOADTHING_TOKEN,
+          isDev: false,
+        },
+      })
+    );
+  } else {
+    app.use('/api/uploadthing', (_req: Request, res: Response) => {
+      res.status(503).json({
+        error: 'UploadThing storage is not configured. Set UPLOADTHING_TOKEN in Secrets or Vercel.',
+      });
+    });
+  }
+
   app.get('/api/config', (_req: Request, res: Response) => {
     res.json({
       supabaseConfigured: isSupabaseConfigured,
-      githubConfigured: isGitHubConfigured,
-      githubReleaseTag: GITHUB_RELEASE_TAG,
+      uploadthingConfigured: isUploadThingConfigured,
       maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
+      maxFileSizeLabel: MAX_FILE_SIZE_LABEL,
       chunkSizeBytes: CHUNK_SIZE_BYTES,
-      storageBackend: isGitHubConfigured ? 'github' : 'disk',
+      storageBackend: isUploadThingConfigured ? 'uploadthing' : 'disk',
       isServerless: IS_VERCEL,
     });
   });
@@ -1541,7 +1491,7 @@ export async function createApp(): Promise<Express> {
   app.get('/api/buckets', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
-      await syncUserGitHubAssetsIfEmpty(userId);
+      await syncUserUploadThingAssetsIfEmpty(userId);
       const buckets = db
         .prepare('SELECT * FROM user_buckets WHERE user_id = ? ORDER BY created_at DESC')
         .all(userId) as unknown as DbBucketRow[];
@@ -1629,24 +1579,28 @@ export async function createApp(): Promise<Express> {
 
       const bucketFiles = db
         .prepare(
-          'SELECT storage_key, is_folder, storage_backend, github_asset_id FROM user_files WHERE user_id = ? AND bucket_id = ?'
+          'SELECT storage_key, is_folder, storage_backend, ut_file_key FROM user_files WHERE user_id = ? AND bucket_id = ?'
         )
         .all(userId, bucketId) as unknown as Array<{
         storage_key: string;
         is_folder: number;
         storage_backend: string;
-        github_asset_id: string;
+        ut_file_key: string;
       }>;
 
+      const utKeysToDelete: string[] = [];
       for (const f of bucketFiles) {
         if (!f.is_folder) {
-          if (f.storage_backend === 'github' && f.github_asset_id) {
-            await deleteGitHubAsset(f.github_asset_id);
+          if (f.storage_backend === 'uploadthing' && f.ut_file_key) {
+            utKeysToDelete.push(f.ut_file_key);
           } else {
             const diskPath = resolveSafeDiskPath(UPLOADS_DIR, ...f.storage_key.split('/'));
             await fs.promises.unlink(diskPath).catch(() => undefined);
           }
         }
+      }
+      if (utKeysToDelete.length > 0) {
+        await deleteUploadThingFiles(utKeysToDelete);
       }
 
       const bucketDiskDir = resolveSafeDiskPath(UPLOADS_DIR, userId, bucket.slug);
@@ -1665,7 +1619,7 @@ export async function createApp(): Promise<Express> {
   app.get('/api/files', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
-      await syncUserGitHubAssetsIfEmpty(userId);
+      await syncUserUploadThingAssetsIfEmpty(userId);
       const bucketId = String(req.query.bucketId || '').trim();
       const folderPath = sanitizeFolderPath(String(req.query.folder || ''));
       const search = String(req.query.search || '').trim();
@@ -1815,7 +1769,103 @@ export async function createApp(): Promise<Express> {
     return safeName;
   }
 
-  // Fast single-request direct upload (streams directly to GitHub Release V1.0 or disk)
+  // Persist completed direct-to-CDN UploadThing uploads into SQLite
+  app.post('/api/uploads/uploadthing/complete', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!isUploadThingConfigured) {
+        res.status(503).json({ error: 'UploadThing storage is not configured on the server.' });
+        return;
+      }
+
+      const userId = req.user!.id;
+      const bucketId = String(req.body?.bucketId || '').trim();
+      const rawName = String(req.body?.fileName || '');
+      const folderPath = sanitizeFolderPath(String(req.body?.folderPath || ''));
+      const clientMime = String(req.body?.mimeType || '');
+      const fileSize = Number(req.body?.fileSize ?? -1);
+      const fileKey = String(req.body?.fileKey || '').trim();
+      const rawUfsUrl = String(req.body?.ufsUrl || '').trim();
+
+      const bucket = db
+        .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
+        .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+
+      if (!bucket) {
+        res.status(400).json({ error: 'Please create or select a storage bucket first.' });
+        return;
+      }
+
+      if (!rawName || !Number.isFinite(fileSize) || fileSize < 0) {
+        res.status(400).json({ error: 'Invalid file metadata.' });
+        return;
+      }
+
+      if (fileSize > MAX_FILE_SIZE_BYTES) {
+        res.status(413).json({
+          error: `File exceeds the ${MAX_FILE_SIZE_LABEL} UploadThing upload limit.`,
+        });
+        return;
+      }
+
+      if (!fileKey || fileKey.length > 256 || /[\s/\\]/.test(fileKey)) {
+        res.status(400).json({ error: 'Invalid UploadThing file key.' });
+        return;
+      }
+
+      if (rawUfsUrl && !isTrustedUploadThingUrl(rawUfsUrl)) {
+        res.status(400).json({ error: 'Invalid UploadThing CDN URL.' });
+        return;
+      }
+
+      const resolvedCdnUrl = rawUfsUrl
+        ? rawUfsUrl
+        : UT_APP_ID
+          ? `https://${UT_APP_ID}.ufs.sh/f/${encodeURIComponent(fileKey)}`
+          : '';
+
+      if (!isTrustedUploadThingUrl(resolvedCdnUrl)) {
+        res.status(400).json({ error: 'Invalid UploadThing CDN URL.' });
+        return;
+      }
+
+      const safeName = resolveUniqueFileName(userId, bucketId, folderPath, rawName);
+      const mimeType = inferMimeType(safeName, clientMime);
+      const storageKey = [userId, bucket.slug, folderPath, safeName].filter(Boolean).join('/');
+      const id = crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+
+      db.prepare(
+        `INSERT INTO user_files
+          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, ut_file_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'uploadthing', ?, ?)`
+      ).run(
+        id,
+        userId,
+        bucketId,
+        safeName,
+        folderPath,
+        storageKey,
+        mimeType,
+        fileSize,
+        resolvedCdnUrl,
+        fileKey,
+        createdAt
+      );
+
+      const created = db
+        .prepare('SELECT * FROM user_files WHERE id = ?')
+        .get(id) as unknown as DbFileRow;
+
+      res.status(201).json({ file: serializeFileRow(req, created) });
+    } catch (err) {
+      console.error('UploadThing complete error:', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to save uploaded file.',
+      });
+    }
+  });
+
+  // Fast single-request direct upload to disk (local fallback when UploadThing is not configured)
   app.post('/api/uploads/direct', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
@@ -1862,32 +1912,15 @@ export async function createApp(): Promise<Express> {
       const id = crypto.randomUUID();
       const createdAt = new Date().toISOString();
 
-      let publicUrl = '';
-      let storageBackend: 'github' | 'disk' = 'disk';
-      let githubAssetId = '';
-
-      if (isGitHubConfigured) {
-        const uploaded = await uploadToGitHubRelease({
-          userId,
-          fileName: safeName,
-          mimeType,
-          contentLength: payloadBuffer.length,
-          createBody: () => payloadBuffer,
-        });
-        publicUrl = uploaded.browserDownloadUrl;
-        storageBackend = 'github';
-        githubAssetId = uploaded.assetId;
-      } else {
-        const finalDiskPath = resolveSafeDiskPath(UPLOADS_DIR, ...storageKey.split('/'));
-        await fs.promises.mkdir(path.dirname(finalDiskPath), { recursive: true });
-        await fs.promises.writeFile(finalDiskPath, payloadBuffer);
-        publicUrl = buildPublicFileUrl(req, storageKey);
-      }
+      const finalDiskPath = resolveSafeDiskPath(UPLOADS_DIR, ...storageKey.split('/'));
+      await fs.promises.mkdir(path.dirname(finalDiskPath), { recursive: true });
+      await fs.promises.writeFile(finalDiskPath, payloadBuffer);
+      const publicUrl = buildPublicFileUrl(req, storageKey);
 
       db.prepare(
         `INSERT INTO user_files
-          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, github_asset_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, ut_file_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'disk', '', ?)`
       ).run(
         id,
         userId,
@@ -1898,8 +1931,6 @@ export async function createApp(): Promise<Express> {
         mimeType,
         payloadBuffer.length,
         publicUrl,
-        storageBackend,
-        githubAssetId,
         createdAt
       );
 
@@ -1916,7 +1947,7 @@ export async function createApp(): Promise<Express> {
     }
   });
 
-  // Initialize chunked upload (up to 2 GB for GitHub Release, or 6 GB on disk)
+  // Initialize chunked upload to disk (fallback when UploadThing is not configured)
   app.post('/api/uploads/init', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
@@ -1942,9 +1973,7 @@ export async function createApp(): Promise<Express> {
 
       if (fileSize > MAX_FILE_SIZE_BYTES) {
         res.status(413).json({
-          error: isGitHubConfigured
-            ? 'File exceeds the 2 GB GitHub Release asset size limit.'
-            : 'File exceeds the 6 GB maximum upload limit.',
+          error: `File exceeds the ${MAX_FILE_SIZE_LABEL} maximum upload limit.`,
         });
         return;
       }
@@ -2175,41 +2204,20 @@ export async function createApp(): Promise<Express> {
 
       const id = crypto.randomUUID();
       const createdAt = new Date().toISOString();
-      let publicUrl = '';
-      let storageBackend: 'github' | 'disk' = 'disk';
-      let githubAssetId = '';
-
-      if (isGitHubConfigured) {
-        const uploaded = await uploadToGitHubRelease({
-          userId: session.userId,
-          fileName: session.fileName,
-          mimeType: session.mimeType,
-          contentLength: session.fileSize,
-          createBody: () =>
-            Readable.toWeb(
-              fs.createReadStream(session.tempFilePath, { highWaterMark: 1024 * 1024 })
-            ) as unknown as ReadableStream<Uint8Array>,
-        });
-        publicUrl = uploaded.browserDownloadUrl;
-        storageBackend = 'github';
-        githubAssetId = uploaded.assetId;
+      const finalDiskPath = resolveSafeDiskPath(UPLOADS_DIR, ...session.storageKey.split('/'));
+      await fs.promises.mkdir(path.dirname(finalDiskPath), { recursive: true });
+      try {
+        await fs.promises.rename(session.tempFilePath, finalDiskPath);
+      } catch {
+        await fs.promises.copyFile(session.tempFilePath, finalDiskPath);
         await fs.promises.unlink(session.tempFilePath).catch(() => undefined);
-      } else {
-        const finalDiskPath = resolveSafeDiskPath(UPLOADS_DIR, ...session.storageKey.split('/'));
-        await fs.promises.mkdir(path.dirname(finalDiskPath), { recursive: true });
-        try {
-          await fs.promises.rename(session.tempFilePath, finalDiskPath);
-        } catch {
-          await fs.promises.copyFile(session.tempFilePath, finalDiskPath);
-          await fs.promises.unlink(session.tempFilePath).catch(() => undefined);
-        }
-        publicUrl = buildPublicFileUrl(req, session.storageKey);
       }
+      const publicUrl = buildPublicFileUrl(req, session.storageKey);
 
       db.prepare(
         `INSERT INTO user_files
-          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, github_asset_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, ut_file_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'disk', '', ?)`
       ).run(
         id,
         session.userId,
@@ -2220,8 +2228,6 @@ export async function createApp(): Promise<Express> {
         session.mimeType,
         session.fileSize,
         publicUrl,
-        storageBackend,
-        githubAssetId,
         createdAt
       );
 
@@ -2289,10 +2295,11 @@ export async function createApp(): Promise<Express> {
           )
           .all(userId, target.bucket_id, folderFullPath, `${folderFullPath}/%`) as unknown as DbFileRow[];
 
+        const utKeysToDelete: string[] = [];
         for (const child of children) {
           if (!child.is_folder) {
-            if (child.storage_backend === 'github' && child.github_asset_id) {
-              await deleteGitHubAsset(child.github_asset_id);
+            if (child.storage_backend === 'uploadthing' && child.ut_file_key) {
+              utKeysToDelete.push(child.ut_file_key);
             } else {
               const childDisk = resolveSafeDiskPath(UPLOADS_DIR, ...child.storage_key.split('/'));
               await fs.promises.unlink(childDisk).catch(() => undefined);
@@ -2300,12 +2307,15 @@ export async function createApp(): Promise<Express> {
           }
           db.prepare('DELETE FROM user_files WHERE id = ? AND user_id = ?').run(child.id, userId);
         }
+        if (utKeysToDelete.length > 0) {
+          await deleteUploadThingFiles(utKeysToDelete);
+        }
 
         const diskFolder = resolveSafeDiskPath(UPLOADS_DIR, ...target.storage_key.split('/'));
         await fs.promises.rm(diskFolder, { recursive: true, force: true }).catch(() => undefined);
       } else {
-        if (target.storage_backend === 'github' && target.github_asset_id) {
-          await deleteGitHubAsset(target.github_asset_id);
+        if (target.storage_backend === 'uploadthing' && target.ut_file_key) {
+          await deleteUploadThingFiles(target.ut_file_key);
         } else {
           const fileDisk = resolveSafeDiskPath(UPLOADS_DIR, ...target.storage_key.split('/'));
           await fs.promises.unlink(fileDisk).catch(() => undefined);
@@ -2320,7 +2330,7 @@ export async function createApp(): Promise<Express> {
     }
   });
 
-  // Server-side live URL verification (handles external GitHub Release redirects without browser CORS errors)
+  // Server-side live URL verification for UploadThing CDN or local disk assets
   app.get('/api/files/:id/verify', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
@@ -2335,28 +2345,35 @@ export async function createApp(): Promise<Express> {
       }
 
       const serialized = serializeFileRow(req, target);
-      const checkRes = await fetch(serialized.public_url, {
-        method: 'HEAD',
-        redirect: 'follow',
-      });
+      if (target.storage_backend === 'uploadthing' && isTrustedUploadThingUrl(serialized.public_url)) {
+        const checkRes = await fetch(serialized.public_url, {
+          method: 'HEAD',
+          redirect: 'follow',
+        });
 
-      if (checkRes.ok) {
-        res.json({ live: true, status: checkRes.status });
+        if (checkRes.ok) {
+          res.json({ live: true, status: checkRes.status });
+          return;
+        }
+
+        if (target.ut_file_key && utapi) {
+          const urls = await utapi.getFileUrls(target.ut_file_key).catch(() => ({ data: [] }));
+          if (urls.data.some((d) => d.key === target.ut_file_key && Boolean(d.url))) {
+            res.json({ live: true, status: 200 });
+            return;
+          }
+        }
+
+        res.json({ live: false, status: checkRes.status });
         return;
       }
 
-      if (target.storage_backend === 'github' && target.github_asset_id && isGitHubConfigured) {
-        const owner = encodeURIComponent(GITHUB_OWNER);
-        const repo = encodeURIComponent(GITHUB_REPO);
-        const apiCheck = await fetch(
-          `https://api.github.com/repos/${owner}/${repo}/releases/assets/${encodeURIComponent(target.github_asset_id)}`,
-          { headers: getGitHubApiHeaders() }
-        );
-        res.json({ live: apiCheck.ok, status: apiCheck.status });
-        return;
-      }
-
-      res.json({ live: false, status: checkRes.status });
+      const diskPath = resolveSafeDiskPath(UPLOADS_DIR, ...target.storage_key.split('/'));
+      const exists = await fs.promises
+        .stat(diskPath)
+        .then((s) => s.isFile())
+        .catch(() => false);
+      res.json({ live: exists, status: exists ? 200 : 404 });
     } catch {
       res.json({ live: false, status: 0 });
     }

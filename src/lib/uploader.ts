@@ -1,3 +1,5 @@
+import { genUploader, UploadAbortedError } from 'uploadthing/client';
+import type { AssetUploadRouter } from '../../server';
 import type { UserFileRecord } from '../types';
 
 export interface UploadProgressPayload {
@@ -27,11 +29,30 @@ export class UploadCancelledError extends Error {
   }
 }
 
+const { uploadFiles } = genUploader<AssetUploadRouter>({
+  url: '/api/uploadthing',
+  fetch: (input, init) => {
+    const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const isSameOriginApi =
+      targetUrl.startsWith('/api/') ||
+      (typeof window !== 'undefined' && targetUrl.startsWith(`${window.location.origin}/api/`));
+
+    if (isSameOriginApi) {
+      return fetch(input, {
+        ...init,
+        credentials: 'include',
+      });
+    }
+    return fetch(input, init);
+  },
+});
+
 export async function streamLargeFileUpload(params: {
   file: File;
   bucketId: string;
   folderPath: string;
   authToken?: string;
+  storageBackend?: 'disk' | 'uploadthing';
   directThresholdBytes?: number;
   sequentialChunks?: boolean;
   onProgress: (progress: UploadProgressPayload) => void;
@@ -43,6 +64,7 @@ export async function streamLargeFileUpload(params: {
     bucketId,
     folderPath,
     authToken,
+    storageBackend = 'disk',
     directThresholdBytes,
     sequentialChunks,
     onProgress,
@@ -50,16 +72,28 @@ export async function streamLargeFileUpload(params: {
     registerAbort,
   } = params;
 
-  let cancelled = false;
-  const activeXhrs = new Set<XMLHttpRequest>();
-  let uploadId = '';
-
   const authHeaders: Record<string, string> = {
     'X-Requested-With': 'AssetVault',
   };
   if (authToken) {
     authHeaders.Authorization = `Bearer ${authToken}`;
   }
+
+  if (storageBackend === 'uploadthing') {
+    return uploadDirectToUploadThing({
+      file,
+      bucketId,
+      folderPath,
+      authHeaders,
+      onProgress,
+      onPhaseChange,
+      registerAbort,
+    });
+  }
+
+  let cancelled = false;
+  const activeXhrs = new Set<XMLHttpRequest>();
+  let uploadId = '';
 
   const abortFn = () => {
     cancelled = true;
@@ -441,4 +475,119 @@ function uploadSingleChunk(params: {
 
     xhr.send(blob);
   });
+}
+
+async function uploadDirectToUploadThing(params: {
+  file: File;
+  bucketId: string;
+  folderPath: string;
+  authHeaders: Record<string, string>;
+  onProgress: (progress: UploadProgressPayload) => void;
+  onPhaseChange?: (phase: 'uploading' | 'finalizing') => void;
+  registerAbort: (abortFn: () => void) => void;
+}): Promise<UserFileRecord> {
+  const { file, bucketId, folderPath, authHeaders, onProgress, onPhaseChange, registerAbort } =
+    params;
+
+  const controller = new AbortController();
+  let cancelled = false;
+
+  registerAbort(() => {
+    cancelled = true;
+    controller.abort();
+  });
+
+  if (cancelled) {
+    throw new UploadCancelledError();
+  }
+
+  onPhaseChange?.('uploading');
+  const startTime = performance.now();
+  const totalBytes = file.size;
+
+  let uploadedResult: Awaited<ReturnType<typeof uploadFiles>>;
+  try {
+    uploadedResult = await uploadFiles('assetUploader', {
+      files: [file],
+      signal: controller.signal,
+      headers: {
+        ...authHeaders,
+        'x-bucket-id': bucketId,
+        'x-folder-path': folderPath,
+      },
+      onUploadProgress: ({ loaded }) => {
+        const safeLoaded = Math.min(Math.max(Number(loaded || 0), 0), totalBytes);
+        const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.1);
+        const progressPct =
+          totalBytes > 0 ? Math.min((safeLoaded / totalBytes) * 100, 99.5) : 95;
+        onProgress({
+          uploadedBytes: safeLoaded,
+          fileSize: totalBytes,
+          progressPct,
+          speedBytesPerSec: safeLoaded / elapsedSec,
+        });
+      },
+    });
+  } catch (err) {
+    if (
+      cancelled ||
+      controller.signal.aborted ||
+      err instanceof UploadAbortedError ||
+      (err as { _tag?: string; name?: string } | null)?._tag === 'UploadAborted' ||
+      (err as { name?: string } | null)?.name === 'UploadAbortedError'
+    ) {
+      throw new UploadCancelledError();
+    }
+    const msg =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Direct upload to UploadThing failed.';
+    throw new Error(msg);
+  }
+
+  if (cancelled || controller.signal.aborted) {
+    throw new UploadCancelledError();
+  }
+
+  const uploaded = uploadedResult[0];
+  if (!uploaded || !uploaded.key) {
+    throw new Error('UploadThing did not return a valid file record.');
+  }
+
+  onPhaseChange?.('finalizing');
+
+  const completeRes = await fetch('/api/uploads/uploadthing/complete', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({
+      bucketId,
+      folderPath,
+      fileName: file.name,
+      fileSize: totalBytes,
+      mimeType: file.type || 'application/octet-stream',
+      fileKey: uploaded.key,
+      ufsUrl: uploaded.ufsUrl,
+    }),
+  });
+
+  if (!completeRes.ok) {
+    const errBody = await completeRes.json().catch(() => ({}));
+    throw new Error(errBody.error || 'Failed to save uploaded file metadata.');
+  }
+
+  const completeData = (await completeRes.json()) as { file: UserFileRecord };
+  const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.1);
+
+  onProgress({
+    uploadedBytes: totalBytes,
+    fileSize: totalBytes,
+    progressPct: 100,
+    speedBytesPerSec: totalBytes / elapsedSec,
+  });
+
+  return completeData.file;
 }

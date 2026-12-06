@@ -36,17 +36,22 @@ export function FileDetailsPanel({ file, authToken, onClose, onDelete }: FileDet
   const [urlStatus, setUrlStatus] = useState<'idle' | 'checking' | 'live' | 'error'>('idle');
 
   const directUrl = file ? resolvePublicFileUrl(file) : '';
-  const isGitHubHosted = Boolean(
-    file && (file.storage_backend === 'github' || directUrl.startsWith('https://github.com/'))
+  const isUploadThingHosted = Boolean(
+    file &&
+      (file.storage_backend === 'uploadthing' ||
+        directUrl.includes('.ufs.sh/') ||
+        directUrl.includes('utfs.io/'))
   );
   const isPrivatePreviewHost =
     typeof window !== 'undefined' &&
     window.location.hostname.startsWith('ais-dev-') &&
-    !isGitHubHosted;
+    !isUploadThingHosted;
 
   const checkLiveUrl = async (targetFile: UserFileRecord, targetUrl: string): Promise<boolean> => {
     const external =
-      targetFile.storage_backend === 'github' || targetUrl.startsWith('https://github.com/');
+      targetFile.storage_backend === 'uploadthing' ||
+      targetUrl.includes('.ufs.sh/') ||
+      targetUrl.includes('utfs.io/');
     if (external) {
       const headers: Record<string, string> = {};
       if (authToken) {
@@ -248,9 +253,7 @@ export function FileDetailsPanel({ file, authToken, onClose, onDelete }: FileDet
               {urlStatus === 'checking'
                 ? 'Checking...'
                 : urlStatus === 'live'
-                  ? isGitHubHosted
-                    ? 'Verified live'
-                    : 'Verified live (CORS OK)'
+                  ? 'Verified live (CORS OK)'
                   : urlStatus === 'error'
                     ? 'Check failed — retry'
                     : 'Test live URL'}
@@ -321,10 +324,10 @@ export function FileDetailsPanel({ file, authToken, onClose, onDelete }: FileDet
             <span className="text-slate-500">Directory</span>
             <span className="font-mono text-slate-800">/{file.folder_path || 'root'}</span>
           </div>
-          {isGitHubHosted && (
+          {isUploadThingHosted && (
             <div className="flex items-center justify-between py-2.5">
               <span className="text-slate-500">Storage Host</span>
-              <span className="font-mono text-slate-800">GitHub Release V1.0</span>
+              <span className="font-mono text-slate-800">UploadThing CDN</span>
             </div>
           )}
           <div className="flex items-center justify-between py-2.5">
