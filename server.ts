@@ -10,7 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { createClient } from '@supabase/supabase-js';
 import { createRouteHandler, createUploadthing, UTFiles } from 'uploadthing/express';
-import { UTApi, UploadThingError } from 'uploadthing/server';
+import { UTApi, UTFile, UploadThingError } from 'uploadthing/server';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_VERCEL = Boolean(process.env.VERCEL);
@@ -97,25 +97,103 @@ function parseRequestedUploadThingSize(raw: string): {
   return chosen;
 }
 
-export function normalizeAndValidateUploadThingToken(rawValue: string): {
+export function normalizeAndValidateUploadThingToken(
+  rawValue: string,
+  extraEnv?: {
+    secret?: string;
+    appId?: string;
+    region?: string;
+  }
+): {
   token: string;
   configured: boolean;
   appId: string;
   error: string;
 } {
-  let cleaned = String(rawValue || '').trim();
-  if (!cleaned) {
-    return { token: '', configured: false, appId: '', error: '' };
-  }
-
   const stripOuterWrappers = (val: string) =>
     val.trim().replace(/^[`'"\s]+|[`'"\s]+$/g, '').trim();
 
-  cleaned = stripOuterWrappers(cleaned);
+  let rawTokenInput = String(rawValue || '').trim();
+  let secretCandidate = stripOuterWrappers(String(extraEnv?.secret || ''));
+  let appIdCandidate = stripOuterWrappers(String(extraEnv?.appId || ''));
+  const rawRegions = stripOuterWrappers(String(extraEnv?.region || ''));
+  const regionsList = rawRegions
+    ? rawRegions
+        .split(',')
+        .map((r) => stripOuterWrappers(r))
+        .filter(Boolean)
+    : ['sea1'];
+
+  // If user pasted multiple KEY='VALUE' lines into one Vercel/Secrets box, extract each key cleanly
+  if (rawTokenInput.includes('\n') || /\bUPLOADTHING_(?:SECRET|APP_ID)\s*=/i.test(rawTokenInput)) {
+    const tokenLineMatch = rawTokenInput.match(/(?:^|\n)\s*UPLOADTHING_TOKEN\s*=\s*([^\n]+)/i);
+    const secretLineMatch = rawTokenInput.match(
+      /(?:^|\n)\s*(?:UPLOADTHING_SECRET|UPLOADTHING_API_KEY)\s*=\s*([^\n]+)/i
+    );
+    const appIdLineMatch = rawTokenInput.match(/(?:^|\n)\s*UPLOADTHING_APP_ID\s*=\s*([^\n]+)/i);
+    if (secretLineMatch && !secretCandidate) {
+      secretCandidate = stripOuterWrappers(secretLineMatch[1]);
+    }
+    if (appIdLineMatch && !appIdCandidate) {
+      appIdCandidate = stripOuterWrappers(appIdLineMatch[1]);
+    }
+    if (tokenLineMatch) {
+      rawTokenInput = tokenLineMatch[1].trim();
+    } else if (secretCandidate && appIdCandidate) {
+      rawTokenInput = '';
+    }
+  }
+
+  let cleaned = stripOuterWrappers(rawTokenInput);
   cleaned = cleaned.replace(/^UPLOADTHING_TOKEN\s*=\s*/i, '');
   cleaned = stripOuterWrappers(cleaned);
   cleaned = cleaned.replace(/^Bearer\s+/i, '');
   cleaned = stripOuterWrappers(cleaned);
+
+  // If no v7 token was given (or it's a sk_ secret) and UPLOADTHING_SECRET + UPLOADTHING_APP_ID exist, synthesize the v7 JSON token
+  if ((!cleaned || /^sk_/i.test(cleaned)) && secretCandidate) {
+    const resolvedSecret = /^sk_/i.test(cleaned) ? cleaned : secretCandidate;
+    if (resolvedSecret.startsWith('sk_') && appIdCandidate) {
+      const builtPayload = {
+        apiKey: resolvedSecret,
+        appId: appIdCandidate,
+        regions: regionsList.length > 0 ? regionsList : ['sea1'],
+      };
+      const builtBase64 = Buffer.from(JSON.stringify(builtPayload), 'utf8').toString('base64');
+      return {
+        token: builtBase64,
+        configured: true,
+        appId: appIdCandidate,
+        error: '',
+      };
+    }
+    if (!appIdCandidate) {
+      return {
+        token: '',
+        configured: false,
+        appId: '',
+        error:
+          'UPLOADTHING_SECRET is set, so please also add UPLOADTHING_APP_ID (or set UPLOADTHING_TOKEN directly from UploadThing Dashboard -> API Keys).',
+      };
+    }
+  }
+
+  if (!cleaned && secretCandidate && appIdCandidate && secretCandidate.startsWith('sk_')) {
+    const builtBase64 = Buffer.from(
+      JSON.stringify({
+        apiKey: secretCandidate,
+        appId: appIdCandidate,
+        regions: regionsList.length > 0 ? regionsList : ['sea1'],
+      }),
+      'utf8'
+    ).toString('base64');
+    return {
+      token: builtBase64,
+      configured: true,
+      appId: appIdCandidate,
+      error: '',
+    };
+  }
 
   if (!cleaned) {
     return { token: '', configured: false, appId: '', error: '' };
@@ -202,14 +280,30 @@ export function normalizeAndValidateUploadThingToken(rawValue: string): {
     }
   }
 
-  // Catch legacy v6 sk_live_ / sk_test_ API keys before passing them to the v7 SDK
+  // Catch legacy v6 sk_live_ / sk_test_ API keys when UPLOADTHING_APP_ID is absent
   if (/^sk_/i.test(cleaned)) {
+    if (appIdCandidate) {
+      const builtBase64 = Buffer.from(
+        JSON.stringify({
+          apiKey: cleaned,
+          appId: appIdCandidate,
+          regions: regionsList.length > 0 ? regionsList : ['sea1'],
+        }),
+        'utf8'
+      ).toString('base64');
+      return {
+        token: builtBase64,
+        configured: true,
+        appId: appIdCandidate,
+        error: '',
+      };
+    }
     return {
       token: '',
       configured: false,
       appId: '',
       error:
-        "UPLOADTHING_TOKEN starts with 'sk_...' (legacy v6 secret key). UploadThing v7 requires the base64 Token (starts with 'eyJ...') from Dashboard -> API Keys.",
+        "UPLOADTHING_TOKEN starts with 'sk_...' (legacy v6 secret key). Either also add UPLOADTHING_APP_ID, or replace UPLOADTHING_TOKEN with the v7 Token (starts with 'eyJ...') from Dashboard -> API Keys.",
     };
   }
 
@@ -256,7 +350,11 @@ function resolveUploadThingConfig(): {
   maxFileSizeBytes: number;
   maxFileSizeLabel: string;
 } {
-  const validated = normalizeAndValidateUploadThingToken(process.env.UPLOADTHING_TOKEN || '');
+  const validated = normalizeAndValidateUploadThingToken(process.env.UPLOADTHING_TOKEN || '', {
+    secret: process.env.UPLOADTHING_SECRET || process.env.UPLOADTHING_API_KEY || '',
+    appId: process.env.UPLOADTHING_APP_ID || '',
+    region: process.env.UPLOADTHING_REGION || process.env.UPLOADTHING_REGIONS || '',
+  });
   if (validated.configured && validated.token) {
     process.env.UPLOADTHING_TOKEN = validated.token;
   } else if (validated.error) {
@@ -439,6 +537,14 @@ db.exec(`
     part_number INTEGER NOT NULL,
     byte_count INTEGER NOT NULL,
     PRIMARY KEY (upload_id, part_number)
+  );
+
+  CREATE TABLE IF NOT EXISTS user_tombstones (
+    user_id TEXT NOT NULL,
+    item_type TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    deleted_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (user_id, item_type, item_key)
   );
 `);
 
@@ -872,10 +978,104 @@ function serializeFileRow(req: Request, row: DbFileRow) {
 }
 
 const lastUploadThingSyncAt = new Map<string, number>();
+const inFlightUserSyncs = new Map<string, Promise<void>>();
+const userManifestWriteQueue = new Map<string, Promise<void>>();
+let authVaultSyncedAt = 0;
+
+const VAULT_MANIFEST_PREFIX = 'av_manifest:';
+const AUTH_VAULT_PREFIX = 'av_auth_vault:';
+const TOMBSTONE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+function extractUploadThingVaultKeyMaterial(): Buffer {
+  if (UPLOADTHING_TOKEN) {
+    try {
+      const decoded = JSON.parse(Buffer.from(UPLOADTHING_TOKEN, 'base64').toString('utf8')) as {
+        apiKey?: string;
+        appId?: string;
+      };
+      if (decoded.apiKey) {
+        return crypto
+          .createHash('sha256')
+          .update(`av-vault-enc:${decoded.apiKey}:${decoded.appId || UT_APP_ID}`)
+          .digest();
+      }
+    } catch {
+      // Fallback to token hash
+    }
+    return crypto.createHash('sha256').update(`av-vault-enc:${UPLOADTHING_TOKEN}`).digest();
+  }
+  return crypto.createHash('sha256').update(TOKEN_SIGNING_SECRET).digest();
+}
+
+const VAULT_KEY_MATERIAL = extractUploadThingVaultKeyMaterial();
+
+function deriveVaultEncryptionKey(scope: string): Buffer {
+  return crypto.createHmac('sha256', VAULT_KEY_MATERIAL).update(scope).digest();
+}
+
+function encryptVaultPayload(scope: string, payload: unknown): string {
+  const key = deriveVaultEncryptionKey(scope);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    v: 1,
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: ciphertext.toString('base64'),
+  });
+}
+
+function decryptVaultPayload<T>(scope: string, rawJson: string): T | null {
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      v?: number;
+      iv?: string;
+      tag?: string;
+      data?: string;
+    };
+    if (
+      !parsed ||
+      parsed.v !== 1 ||
+      typeof parsed.iv !== 'string' ||
+      typeof parsed.tag !== 'string' ||
+      typeof parsed.data !== 'string'
+    ) {
+      return null;
+    }
+    const key = deriveVaultEncryptionKey(scope);
+    const iv = Buffer.from(parsed.iv, 'base64');
+    const tag = Buffer.from(parsed.tag, 'base64');
+    const ciphertext = Buffer.from(parsed.data, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    return JSON.parse(plaintext) as T;
+  } catch {
+    return null;
+  }
+}
+
+function isInternalVaultCustomId(customId: string | null | undefined): boolean {
+  if (!customId || typeof customId !== 'string') return false;
+  return customId.startsWith(VAULT_MANIFEST_PREFIX) || customId.startsWith(AUTH_VAULT_PREFIX);
+}
 
 function getUserUploadThingCustomIdPrefix(userId: string): string {
   const userHash = crypto.createHash('sha256').update(userId).digest('hex').slice(0, 8);
   return `av_${userHash}:`;
+}
+
+function getUserVaultManifestPrefix(userId: string): string {
+  const userHash = crypto.createHash('sha256').update(userId).digest('hex').slice(0, 8);
+  return `${VAULT_MANIFEST_PREFIX}${userHash}:`;
+}
+
+function buildUserVaultManifestCustomId(userId: string): string {
+  const prefix = getUserVaultManifestPrefix(userId);
+  return `${prefix}${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
 }
 
 function buildUploadThingCustomId(userId: string, bucketSlug: string): string {
@@ -905,6 +1105,516 @@ function formatBucketDisplayName(slug: string): string {
     .slice(0, 60);
 }
 
+interface RemoteUploadThingFileEntry {
+  name: string;
+  size: number;
+  customId: string | null;
+  key: string;
+  id: string;
+  status: 'Deletion Pending' | 'Failed' | 'Uploaded' | 'Uploading';
+  uploadedAt: number;
+}
+
+interface VaultManifestV1 {
+  v: 1;
+  userId: string;
+  updatedAt: string;
+  updatedAtMs: number;
+  buckets: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    created_at: string;
+  }>;
+  folders: Array<{
+    id: string;
+    bucket_id: string;
+    file_name: string;
+    folder_path: string;
+    storage_key: string;
+    created_at: string;
+  }>;
+  files: Array<{
+    id: string;
+    bucket_id: string;
+    file_name: string;
+    folder_path: string;
+    storage_key: string;
+    mime_type: string;
+    size_bytes: number;
+    public_url: string;
+    ut_file_key: string;
+    created_at: string;
+  }>;
+  deletedBucketIds?: Array<{ id: string; deletedAtMs: number }>;
+  deletedFileKeys?: Array<{ utKey: string; deletedAtMs: number }>;
+}
+
+interface AuthVaultV1 {
+  v: 1;
+  updatedAtMs: number;
+  users: DbUserRow[];
+}
+
+function recordUserTombstone(
+  userId: string,
+  itemType: 'bucket' | 'file',
+  itemKey: string
+): void {
+  if (!itemKey) return;
+  try {
+    db.prepare(
+      `INSERT INTO user_tombstones (user_id, item_type, item_key, deleted_at_ms)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id, item_type, item_key) DO UPDATE SET deleted_at_ms = excluded.deleted_at_ms`
+    ).run(userId, itemType, itemKey, Date.now());
+  } catch {
+    // Ignore tombstone persistence error
+  }
+}
+
+function clearUserTombstone(userId: string, itemType: 'bucket' | 'file', itemKey: string): void {
+  if (!itemKey) return;
+  try {
+    db.prepare(
+      'DELETE FROM user_tombstones WHERE user_id = ? AND item_type = ? AND item_key = ?'
+    ).run(userId, itemType, itemKey);
+  } catch {
+    // Ignore
+  }
+}
+
+async function listAllUploadThingFiles(
+  utClient: NonNullable<typeof utapi>
+): Promise<{ files: RemoteUploadThingFileEntry[]; complete: boolean }> {
+  const allFiles: RemoteUploadThingFileEntry[] = [];
+  const seenKeys = new Set<string>();
+  const pageSize = 500;
+  let offset = 0;
+  let hasMore = true;
+
+  for (let page = 0; page < 10 && hasMore; page += 1) {
+    const res = await utClient.listFiles({ limit: pageSize, offset });
+    const batch = res.files || [];
+    for (const f of batch) {
+      if (f && f.key && !seenKeys.has(f.key)) {
+        seenKeys.add(f.key);
+        allFiles.push(f);
+      }
+    }
+    hasMore = Boolean(res.hasMore) && batch.length > 0;
+    offset += batch.length;
+  }
+
+  return { files: allFiles, complete: !hasMore };
+}
+
+async function fetchTrustedUploadThingText(
+  utClient: NonNullable<typeof utapi>,
+  fileKey: string
+): Promise<string | null> {
+  const candidateUrls: string[] = [];
+  if (UT_APP_ID) {
+    candidateUrls.push(`https://${UT_APP_ID}.ufs.sh/f/${encodeURIComponent(fileKey)}`);
+  }
+  try {
+    const urlsRes = await utClient.getFileUrls(fileKey);
+    for (const entry of urlsRes.data || []) {
+      if (entry.url && !candidateUrls.includes(entry.url)) {
+        candidateUrls.push(entry.url);
+      }
+    }
+  } catch {
+    // Fallback to direct UFS CDN URL
+  }
+
+  for (const url of candidateUrls) {
+    if (!isTrustedUploadThingUrl(url)) continue;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(url, { signal: controller.signal, redirect: 'follow' });
+      clearTimeout(timer);
+      if (res.ok) {
+        return await res.text();
+      }
+    } catch {
+      // Try next URL
+    }
+  }
+  return null;
+}
+
+function buildUserManifestSnapshot(userId: string): VaultManifestV1 {
+  const cutoff = Date.now() - TOMBSTONE_RETENTION_MS;
+  db.prepare('DELETE FROM user_tombstones WHERE user_id = ? AND deleted_at_ms < ?').run(
+    userId,
+    cutoff
+  );
+
+  const buckets = db
+    .prepare('SELECT id, name, slug, created_at FROM user_buckets WHERE user_id = ? ORDER BY created_at DESC')
+    .all(userId) as unknown as Array<{
+    id: string;
+    name: string;
+    slug: string;
+    created_at: string;
+  }>;
+
+  const folders = db
+    .prepare(
+      `SELECT id, bucket_id, file_name, folder_path, storage_key, created_at
+       FROM user_files
+       WHERE user_id = ? AND is_folder = 1
+       ORDER BY created_at DESC`
+    )
+    .all(userId) as unknown as Array<{
+    id: string;
+    bucket_id: string;
+    file_name: string;
+    folder_path: string;
+    storage_key: string;
+    created_at: string;
+  }>;
+
+  const files = db
+    .prepare(
+      `SELECT id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, public_url, ut_file_key, created_at
+       FROM user_files
+       WHERE user_id = ? AND is_folder = 0 AND storage_backend = 'uploadthing' AND ut_file_key != ''
+       ORDER BY created_at DESC`
+    )
+    .all(userId) as unknown as Array<{
+    id: string;
+    bucket_id: string;
+    file_name: string;
+    folder_path: string;
+    storage_key: string;
+    mime_type: string;
+    size_bytes: number;
+    public_url: string;
+    ut_file_key: string;
+    created_at: string;
+  }>;
+
+  const tombstoneRows = db
+    .prepare('SELECT item_type, item_key, deleted_at_ms FROM user_tombstones WHERE user_id = ?')
+    .all(userId) as unknown as Array<{
+    item_type: string;
+    item_key: string;
+    deleted_at_ms: number;
+  }>;
+
+  return {
+    v: 1,
+    userId,
+    updatedAt: new Date().toISOString(),
+    updatedAtMs: Date.now(),
+    buckets,
+    folders,
+    files: files.map((f) => ({
+      ...f,
+      size_bytes: Number(f.size_bytes || 0),
+    })),
+    deletedBucketIds: tombstoneRows
+      .filter((t) => t.item_type === 'bucket')
+      .map((t) => ({ id: t.item_key, deletedAtMs: Number(t.deleted_at_ms) })),
+    deletedFileKeys: tombstoneRows
+      .filter((t) => t.item_type === 'file')
+      .map((t) => ({ utKey: t.item_key, deletedAtMs: Number(t.deleted_at_ms) })),
+  };
+}
+
+function applyVaultManifestToDb(userId: string, manifest: VaultManifestV1): void {
+  if (!manifest || manifest.v !== 1 || manifest.userId !== userId) return;
+
+  const now = Date.now();
+  const cutoff = now - TOMBSTONE_RETENTION_MS;
+
+  for (const t of manifest.deletedBucketIds || []) {
+    if (t.id && Number(t.deletedAtMs || 0) > cutoff) {
+      db.prepare(
+        `INSERT INTO user_tombstones (user_id, item_type, item_key, deleted_at_ms)
+         VALUES (?, 'bucket', ?, ?)
+         ON CONFLICT(user_id, item_type, item_key) DO UPDATE SET deleted_at_ms = MAX(user_tombstones.deleted_at_ms, excluded.deleted_at_ms)`
+      ).run(userId, t.id, Number(t.deletedAtMs));
+    }
+  }
+  for (const t of manifest.deletedFileKeys || []) {
+    if (t.utKey && Number(t.deletedAtMs || 0) > cutoff) {
+      db.prepare(
+        `INSERT INTO user_tombstones (user_id, item_type, item_key, deleted_at_ms)
+         VALUES (?, 'file', ?, ?)
+         ON CONFLICT(user_id, item_type, item_key) DO UPDATE SET deleted_at_ms = MAX(user_tombstones.deleted_at_ms, excluded.deleted_at_ms)`
+      ).run(userId, t.utKey, Number(t.deletedAtMs));
+    }
+  }
+
+  const tombstones = db
+    .prepare('SELECT item_type, item_key FROM user_tombstones WHERE user_id = ?')
+    .all(userId) as unknown as Array<{ item_type: string; item_key: string }>;
+  const deletedBucketIds = new Set(tombstones.filter((t) => t.item_type === 'bucket').map((t) => t.item_key));
+  const deletedFileKeys = new Set(tombstones.filter((t) => t.item_type === 'file').map((t) => t.item_key));
+
+  for (const delId of deletedBucketIds) {
+    db.prepare('DELETE FROM user_files WHERE user_id = ? AND bucket_id = ?').run(userId, delId);
+    db.prepare('DELETE FROM user_buckets WHERE id = ? AND user_id = ?').run(delId, userId);
+  }
+  for (const delKey of deletedFileKeys) {
+    db.prepare('DELETE FROM user_files WHERE user_id = ? AND ut_file_key = ?').run(userId, delKey);
+  }
+
+  for (const b of manifest.buckets || []) {
+    if (!b.id || !b.name || !b.slug || deletedBucketIds.has(b.id)) continue;
+    const existingById = db
+      .prepare('SELECT id FROM user_buckets WHERE id = ? AND user_id = ?')
+      .get(b.id, userId) as unknown as { id: string } | undefined;
+
+    if (!existingById) {
+      const slugConflict = db
+        .prepare('SELECT id FROM user_buckets WHERE user_id = ? AND slug = ?')
+        .get(userId, b.slug) as unknown as { id: string } | undefined;
+
+      const resolvedSlug = slugConflict
+        ? `${b.slug.slice(0, 50)}-${b.id.slice(0, 6)}`
+        : b.slug;
+
+      db.prepare(
+        'INSERT OR IGNORE INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
+      ).run(b.id, userId, b.name, resolvedSlug, b.created_at || new Date().toISOString());
+    }
+  }
+
+  const validBucketIds = new Set(
+    (
+      db.prepare('SELECT id FROM user_buckets WHERE user_id = ?').all(userId) as unknown as Array<{
+        id: string;
+      }>
+    ).map((r) => r.id)
+  );
+
+  for (const folder of manifest.folders || []) {
+    if (!folder.id || !folder.bucket_id || !folder.file_name || !validBucketIds.has(folder.bucket_id)) {
+      continue;
+    }
+    const normalizedFolderPath = sanitizeFolderPath(folder.folder_path || '');
+    const duplicateFolder = db
+      .prepare(
+        `SELECT id FROM user_files
+         WHERE user_id = ? AND bucket_id = ? AND folder_path = ? AND file_name = ? AND is_folder = 1`
+      )
+      .get(userId, folder.bucket_id, normalizedFolderPath, folder.file_name);
+
+    if (!duplicateFolder) {
+      db.prepare(
+        `INSERT OR IGNORE INTO user_files
+          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, ut_file_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'inode/directory', 0, 1, '', 'disk', '', ?)`
+      ).run(
+        folder.id,
+        userId,
+        folder.bucket_id,
+        folder.file_name,
+        normalizedFolderPath,
+        folder.storage_key || `${userId}/${folder.bucket_id}/${normalizedFolderPath}/${folder.file_name}`,
+        folder.created_at || new Date().toISOString()
+      );
+    }
+  }
+
+  for (const file of manifest.files || []) {
+    if (
+      !file.ut_file_key ||
+      deletedFileKeys.has(file.ut_file_key) ||
+      !file.bucket_id ||
+      !validBucketIds.has(file.bucket_id)
+    ) {
+      continue;
+    }
+
+    const existingRow = db
+      .prepare('SELECT id, bucket_id, folder_path, file_name FROM user_files WHERE user_id = ? AND ut_file_key = ?')
+      .get(userId, file.ut_file_key) as unknown as
+      | { id: string; bucket_id: string; folder_path: string; file_name: string }
+      | undefined;
+
+    const safeFolderPath = sanitizeFolderPath(file.folder_path || '');
+    const safeUrl = isTrustedUploadThingUrl(file.public_url)
+      ? file.public_url
+      : UT_APP_ID
+        ? `https://${UT_APP_ID}.ufs.sh/f/${encodeURIComponent(file.ut_file_key)}`
+        : '';
+
+    if (!existingRow && safeUrl) {
+      db.prepare(
+        `INSERT OR IGNORE INTO user_files
+          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, ut_file_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'uploadthing', ?, ?)`
+      ).run(
+        file.id || crypto.randomUUID(),
+        userId,
+        file.bucket_id,
+        file.file_name,
+        safeFolderPath,
+        file.storage_key || `${userId}/${file.bucket_id}/${file.file_name}`,
+        file.mime_type || inferMimeType(file.file_name),
+        Number(file.size_bytes || 0),
+        safeUrl,
+        file.ut_file_key,
+        file.created_at || new Date().toISOString()
+      );
+    } else if (existingRow) {
+      // Preserve exact manifest folder/bucket placement when previously discovered via fallback scan
+      if (
+        existingRow.bucket_id !== file.bucket_id ||
+        existingRow.folder_path !== safeFolderPath ||
+        existingRow.file_name !== file.file_name
+      ) {
+        db.prepare(
+          'UPDATE user_files SET bucket_id = ?, folder_path = ?, file_name = ? WHERE id = ? AND user_id = ?'
+        ).run(file.bucket_id, safeFolderPath, file.file_name, existingRow.id, userId);
+      }
+    }
+  }
+}
+
+async function saveUserVaultManifest(
+  userId: string,
+  utClient: typeof utapi = activeUtApi
+): Promise<void> {
+  if (!utClient) return;
+
+  const previous = userManifestWriteQueue.get(userId) || Promise.resolve();
+  const nextWrite = previous
+    .catch(() => undefined)
+    .then(async () => {
+      const manifestPrefix = getUserVaultManifestPrefix(userId);
+      const userHash = crypto.createHash('sha256').update(userId).digest('hex').slice(0, 8);
+      const snapshot = buildUserManifestSnapshot(userId);
+      const encrypted = encryptVaultPayload(`manifest:${userId}`, snapshot);
+      const manifestFile = new UTFile([encrypted], `av-vault-${userHash}.json`, {
+        type: 'application/json',
+        customId: buildUserVaultManifestCustomId(userId),
+      });
+
+      const uploaded = await utClient.uploadFiles(manifestFile);
+      const uploadedKey = uploaded?.data?.key || '';
+      if (!uploadedKey) return;
+
+      lastUploadThingSyncAt.set(userId, Date.now());
+
+      // Best-effort cleanup of older manifest snapshots for this user
+      try {
+        const { files } = await listAllUploadThingFiles(utClient);
+        const staleKeys = files
+          .filter(
+            (f) =>
+              f.key !== uploadedKey &&
+              typeof f.customId === 'string' &&
+              f.customId.startsWith(manifestPrefix)
+          )
+          .map((f) => f.key);
+        if (staleKeys.length > 0) {
+          await utClient.deleteFiles(staleKeys).catch(() => undefined);
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    });
+
+  userManifestWriteQueue.set(userId, nextWrite);
+  try {
+    await nextWrite;
+  } catch {
+    // Non-fatal manifest backup failure
+  }
+}
+
+async function syncAuthUsersVault(utClient: typeof utapi = activeUtApi): Promise<void> {
+  if (!utClient || isSupabaseConfigured) return;
+  const countRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM app_users')
+    .get() as unknown as { cnt: number } | undefined;
+  const now = Date.now();
+  if (Number(countRow?.cnt || 0) > 0 && now - authVaultSyncedAt < 15_000) {
+    return;
+  }
+  authVaultSyncedAt = now;
+
+  try {
+    const { files } = await listAllUploadThingFiles(utClient);
+    const authFiles = files
+      .filter(
+        (f) =>
+          f.status === 'Uploaded' &&
+          typeof f.customId === 'string' &&
+          f.customId.startsWith(AUTH_VAULT_PREFIX)
+      )
+      .sort((a, b) => (b.uploadedAt || 0) - (a.uploadedAt || 0));
+
+    for (const authFile of authFiles) {
+      const rawText = await fetchTrustedUploadThingText(utClient, authFile.key);
+      if (!rawText) continue;
+      const decoded = decryptVaultPayload<AuthVaultV1>('auth-vault', rawText);
+      if (!decoded || decoded.v !== 1 || !Array.isArray(decoded.users)) continue;
+
+      for (const u of decoded.users) {
+        if (!u.id || !u.email || !u.password_hash) continue;
+        db.prepare(
+          `INSERT OR IGNORE INTO app_users (id, email, display_name, password_hash, created_at)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(
+          u.id,
+          u.email.toLowerCase(),
+          u.display_name || u.email.split('@')[0] || 'User',
+          u.password_hash,
+          u.created_at || new Date().toISOString()
+        );
+      }
+      break;
+    }
+  } catch {
+    // Non-fatal fallback sync
+  }
+}
+
+async function saveAuthUsersVault(utClient: typeof utapi = activeUtApi): Promise<void> {
+  if (!utClient || isSupabaseConfigured) return;
+  try {
+    const users = db
+      .prepare('SELECT id, email, display_name, password_hash, created_at FROM app_users')
+      .all() as unknown as DbUserRow[];
+    const payload: AuthVaultV1 = {
+      v: 1,
+      updatedAtMs: Date.now(),
+      users,
+    };
+    const encrypted = encryptVaultPayload('auth-vault', payload);
+    const file = new UTFile([encrypted], 'av-auth-vault.json', {
+      type: 'application/json',
+      customId: `${AUTH_VAULT_PREFIX}${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    });
+    const uploaded = await utClient.uploadFiles(file);
+    const uploadedKey = uploaded?.data?.key || '';
+    if (!uploadedKey) return;
+
+    const { files } = await listAllUploadThingFiles(utClient);
+    const stale = files
+      .filter(
+        (f) =>
+          f.key !== uploadedKey &&
+          typeof f.customId === 'string' &&
+          f.customId.startsWith(AUTH_VAULT_PREFIX)
+      )
+      .map((f) => f.key);
+    if (stale.length > 0) {
+      await utClient.deleteFiles(stale).catch(() => undefined);
+    }
+  } catch {
+    // Non-fatal fallback backup
+  }
+}
+
 function ensureUserBucketForRequest(
   userId: string,
   bucketId: string,
@@ -917,9 +1627,9 @@ function ensureUserBucketForRequest(
     .get(bucketId, userId) as unknown as { id: string; slug: string; name: string } | undefined;
 
   if (existing) return existing;
-  if (!IS_VERCEL) return undefined;
+  if (!IS_VERCEL && !activeUtApi) return undefined;
 
-  // On ephemeral Vercel containers, recreate the user's bucket row when passed from UI state
+  // On ephemeral serverless containers, recreate the user's bucket row when passed from UI state
   const rawName = String(bucketNameHint || bucketSlugHint || '').trim();
   if (!rawName) return undefined;
 
@@ -941,6 +1651,8 @@ function ensureUserBucketForRequest(
     .get(bucketId, userId) as unknown as { id: string; slug: string; name: string } | undefined;
 }
 
+let activeUtApi: typeof utapi = utapi;
+
 const f = createUploadthing();
 
 export const uploadRouter = {
@@ -952,7 +1664,7 @@ export const uploadRouter = {
         acl: 'public-read',
       },
     },
-    { awaitServerData: false }
+    { awaitServerData: false, presignedURLTTL: '6 hours' }
   )
     .middleware(async ({ req, files }) => {
       if (!isUploadThingConfigured) {
@@ -984,12 +1696,22 @@ export const uploadRouter = {
         Array.isArray(bucketSlugHeader) ? bucketSlugHeader[0] : bucketSlugHeader || ''
       ).trim();
 
-      const bucket = ensureUserBucketForRequest(
+      let bucket = ensureUserBucketForRequest(
         user.id,
         bucketId,
         bucketNameHint,
         bucketSlugHint
       );
+
+      if (!bucket) {
+        await syncUserUploadThingAssets(user.id, true);
+        bucket = ensureUserBucketForRequest(
+          user.id,
+          bucketId,
+          bucketNameHint,
+          bucketSlugHint
+        );
+      }
 
       if (!bucket) {
         throw new UploadThingError({
@@ -1021,158 +1743,216 @@ export const uploadRouter = {
 export type AssetUploadRouter = typeof uploadRouter;
 
 async function deleteUploadThingFiles(fileKeys: string | string[]): Promise<void> {
-  if (!utapi) return;
+  if (!activeUtApi) return;
   const keys = (Array.isArray(fileKeys) ? fileKeys : [fileKeys])
     .map((k) => k.trim())
     .filter((k) => k.length > 0);
   if (keys.length === 0) return;
 
   try {
-    await utapi.deleteFiles(keys);
+    await activeUtApi.deleteFiles(keys);
   } catch {
     // Best-effort remote cleanup
   }
 }
 
-async function syncUserUploadThingAssets(userId: string): Promise<void> {
-  if (!utapi) return;
+async function syncUserUploadThingAssets(userId: string, force = false): Promise<void> {
+  const utClient = activeUtApi;
+  if (!utClient) return;
 
-  const existingCountRow = db
+  const existingBucketCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM user_buckets WHERE user_id = ?')
+    .get(userId) as unknown as { cnt: number } | undefined;
+  const existingFileCountRow = db
     .prepare('SELECT COUNT(*) AS cnt FROM user_files WHERE user_id = ?')
     .get(userId) as unknown as { cnt: number } | undefined;
-  const existingCount = Number(existingCountRow?.cnt || 0);
+  const hasAnyLocalData =
+    Number(existingBucketCountRow?.cnt || 0) > 0 || Number(existingFileCountRow?.cnt || 0) > 0;
 
   const now = Date.now();
   const lastSync = lastUploadThingSyncAt.get(userId) || 0;
-  // On Vercel serverless, merge peer container changes with a short 4s cooldown; locally only sync when DB is empty
-  if (existingCount > 0 && (!IS_VERCEL || now - lastSync < 4000)) {
+  // On cold starts / fresh DBs always sync immediately; otherwise rate-limit peer container checks
+  if (!force && hasAnyLocalData && (!IS_VERCEL || now - lastSync < 5000)) {
     return;
   }
-  lastUploadThingSyncAt.set(userId, now);
 
-  try {
-    const listResult = await utapi.listFiles({ limit: 100 });
-    const prefix = getUserUploadThingCustomIdPrefix(userId);
-    const userRemoteFiles = (listResult.files || []).filter(
-      (file) =>
-        file &&
-        file.status === 'Uploaded' &&
-        typeof file.customId === 'string' &&
-        file.customId.startsWith(prefix)
-    );
+  const existingPromise = inFlightUserSyncs.get(userId);
+  if (existingPromise) {
+    await existingPromise;
+    return;
+  }
 
-    const existingUtRows = db
-      .prepare(
-        "SELECT id, ut_file_key, created_at FROM user_files WHERE user_id = ? AND storage_backend = 'uploadthing' AND ut_file_key != ''"
-      )
-      .all(userId) as unknown as Array<{ id: string; ut_file_key: string; created_at: string }>;
+  const syncTask = (async () => {
+    lastUploadThingSyncAt.set(userId, Date.now());
+    try {
+      const listResult = await listAllUploadThingFiles(utClient);
+      const assetPrefix = getUserUploadThingCustomIdPrefix(userId);
+      const manifestPrefix = getUserVaultManifestPrefix(userId);
 
-    const existingKeySet = new Set(existingUtRows.map((r) => r.ut_file_key));
-    const remoteKeySet = new Set(userRemoteFiles.map((f) => f.key));
+      // 1. Hydrate from newest encrypted Vault Manifest (restores buckets, empty buckets, folders, and exact file paths)
+      const manifestFiles = listResult.files
+        .filter(
+          (f) =>
+            f &&
+            f.status === 'Uploaded' &&
+            typeof f.customId === 'string' &&
+            f.customId.startsWith(manifestPrefix)
+        )
+        .sort((a, b) => (b.uploadedAt || 0) - (a.uploadedAt || 0));
 
-    // Prune UploadThing records removed on another Vercel container (only when full list returned and record is >30s old)
-    if (!listResult.hasMore) {
-      for (const localRow of existingUtRows) {
-        if (!remoteKeySet.has(localRow.ut_file_key)) {
-          const createdMs = Date.parse(localRow.created_at);
-          if (!Number.isNaN(createdMs) && now - createdMs > 30_000) {
-            db.prepare('DELETE FROM user_files WHERE id = ? AND user_id = ?').run(
-              localRow.id,
-              userId
-            );
+      let restoredFromManifest = false;
+      for (const mFile of manifestFiles) {
+        const rawText = await fetchTrustedUploadThingText(utClient, mFile.key);
+        if (!rawText) continue;
+        const manifest = decryptVaultPayload<VaultManifestV1>(`manifest:${userId}`, rawText);
+        if (manifest && manifest.v === 1 && manifest.userId === userId) {
+          applyVaultManifestToDb(userId, manifest);
+          restoredFromManifest = true;
+          break;
+        }
+      }
+
+      // Clean up superseded manifest copies if more than 1 exists
+      if (restoredFromManifest && manifestFiles.length > 1) {
+        const staleManifestKeys = manifestFiles.slice(1).map((m) => m.key);
+        await utClient.deleteFiles(staleManifestKeys).catch(() => undefined);
+      }
+
+      // 2. Reconcile actual UploadThing user asset files (never treating internal vault manifests as user files)
+      const userRemoteFiles = listResult.files.filter(
+        (file) =>
+          file &&
+          file.status === 'Uploaded' &&
+          typeof file.customId === 'string' &&
+          file.customId.startsWith(assetPrefix) &&
+          !isInternalVaultCustomId(file.customId)
+      );
+
+      const deletedFileRows = db
+        .prepare("SELECT item_key FROM user_tombstones WHERE user_id = ? AND item_type = 'file'")
+        .all(userId) as unknown as Array<{ item_key: string }>;
+      const deletedFileSet = new Set(deletedFileRows.map((r) => r.item_key));
+
+      const existingUtRows = db
+        .prepare(
+          "SELECT id, ut_file_key, created_at FROM user_files WHERE user_id = ? AND storage_backend = 'uploadthing' AND ut_file_key != ''"
+        )
+        .all(userId) as unknown as Array<{ id: string; ut_file_key: string; created_at: string }>;
+
+      const existingKeySet = new Set(existingUtRows.map((r) => r.ut_file_key));
+      const remoteKeySet = new Set(userRemoteFiles.map((f) => f.key));
+
+      // Prune UploadThing records removed on another Vercel container (only when full paginated list succeeded and record is >45s old)
+      if (listResult.complete) {
+        for (const localRow of existingUtRows) {
+          if (!remoteKeySet.has(localRow.ut_file_key)) {
+            const createdMs = Date.parse(localRow.created_at);
+            if (!Number.isNaN(createdMs) && Date.now() - createdMs > 45_000) {
+              db.prepare('DELETE FROM user_files WHERE id = ? AND user_id = ?').run(
+                localRow.id,
+                userId
+              );
+            }
           }
         }
       }
-    }
 
-    const missingRemoteFiles = userRemoteFiles.filter((f) => !existingKeySet.has(f.key));
-    if (missingRemoteFiles.length === 0) return;
+      const missingRemoteFiles = userRemoteFiles.filter(
+        (f) => !existingKeySet.has(f.key) && !deletedFileSet.has(f.key)
+      );
+      if (missingRemoteFiles.length === 0) return;
 
-    const urlMap = new Map<string, string>();
-    if (!UT_APP_ID) {
-      try {
-        const urlsRes = await utapi.getFileUrls(missingRemoteFiles.map((f) => f.key));
-        for (const item of urlsRes.data || []) {
-          if (item.key && item.url) {
-            urlMap.set(item.key, item.url);
+      const urlMap = new Map<string, string>();
+      if (!UT_APP_ID) {
+        try {
+          const urlsRes = await utClient.getFileUrls(missingRemoteFiles.map((f) => f.key));
+          for (const item of urlsRes.data || []) {
+            if (item.key && item.url) {
+              urlMap.set(item.key, item.url);
+            }
           }
+        } catch {
+          // Fallback if URL lookup fails
         }
-      } catch {
-        // Fallback if URL lookup fails
       }
-    }
 
-    const resolveOrCreateBucketForSlug = (slugHint: string): DbBucketRow => {
-      if (slugHint) {
-        const matched = db
-          .prepare('SELECT * FROM user_buckets WHERE user_id = ? AND slug = ?')
-          .get(userId, slugHint) as unknown as DbBucketRow | undefined;
-        if (matched) return matched;
+      const resolveOrCreateBucketForSlug = (slugHint: string): DbBucketRow => {
+        if (slugHint) {
+          const matched = db
+            .prepare('SELECT * FROM user_buckets WHERE user_id = ? AND slug = ?')
+            .get(userId, slugHint) as unknown as DbBucketRow | undefined;
+          if (matched) return matched;
+
+          const bucketId = crypto.randomUUID();
+          const createdAt = new Date().toISOString();
+          const displayName = formatBucketDisplayName(slugHint);
+          db.prepare(
+            'INSERT OR IGNORE INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
+          ).run(bucketId, userId, displayName, slugHint, createdAt);
+          const created = db
+            .prepare('SELECT * FROM user_buckets WHERE user_id = ? AND slug = ?')
+            .get(userId, slugHint) as unknown as DbBucketRow | undefined;
+          if (created) return created;
+        }
+
+        const firstBucket = db
+          .prepare('SELECT * FROM user_buckets WHERE user_id = ? ORDER BY created_at ASC LIMIT 1')
+          .get(userId) as unknown as DbBucketRow | undefined;
+        if (firstBucket) return firstBucket;
 
         const bucketId = crypto.randomUUID();
         const createdAt = new Date().toISOString();
-        const displayName = formatBucketDisplayName(slugHint);
         db.prepare(
-          'INSERT OR IGNORE INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
-        ).run(bucketId, userId, displayName, slugHint, createdAt);
-        const created = db
-          .prepare('SELECT * FROM user_buckets WHERE user_id = ? AND slug = ?')
-          .get(userId, slugHint) as unknown as DbBucketRow | undefined;
-        if (created) return created;
-      }
-
-      const firstBucket = db
-        .prepare('SELECT * FROM user_buckets WHERE user_id = ? ORDER BY created_at ASC LIMIT 1')
-        .get(userId) as unknown as DbBucketRow | undefined;
-      if (firstBucket) return firstBucket;
-
-      const bucketId = crypto.randomUUID();
-      const createdAt = new Date().toISOString();
-      db.prepare(
-        'INSERT INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
-      ).run(bucketId, userId, 'Cloud Storage', 'cloud-storage', createdAt);
-      return {
-        id: bucketId,
-        user_id: userId,
-        name: 'Cloud Storage',
-        slug: 'cloud-storage',
-        created_at: createdAt,
+          'INSERT INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
+        ).run(bucketId, userId, 'Cloud Storage', 'cloud-storage', createdAt);
+        return {
+          id: bucketId,
+          user_id: userId,
+          name: 'Cloud Storage',
+          slug: 'cloud-storage',
+          created_at: createdAt,
+        };
       };
-    };
 
-    const insertStmt = db.prepare(
-      `INSERT INTO user_files
-        (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, ut_file_key, created_at)
-       VALUES (?, ?, ?, ?, '', ?, ?, ?, 0, ?, 'uploadthing', ?, ?)`
-    );
-
-    for (const remoteFile of missingRemoteFiles) {
-      const slugHint = parseBucketSlugFromCustomId(remoteFile.customId || '', prefix);
-      const bucket = resolveOrCreateBucketForSlug(slugHint);
-      const displayName = sanitizeFileName(remoteFile.name);
-      const storageKey = [userId, bucket.slug, displayName].join('/');
-      const cdnUrl = UT_APP_ID
-        ? `https://${UT_APP_ID}.ufs.sh/f/${encodeURIComponent(remoteFile.key)}`
-        : urlMap.get(remoteFile.key) || `https://utfs.io/f/${encodeURIComponent(remoteFile.key)}`;
-
-      insertStmt.run(
-        crypto.randomUUID(),
-        userId,
-        bucket.id,
-        displayName,
-        storageKey,
-        inferMimeType(displayName),
-        Number(remoteFile.size || 0),
-        cdnUrl,
-        remoteFile.key,
-        remoteFile.uploadedAt
-          ? new Date(remoteFile.uploadedAt).toISOString()
-          : new Date().toISOString()
+      const insertStmt = db.prepare(
+        `INSERT INTO user_files
+          (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, ut_file_key, created_at)
+         VALUES (?, ?, ?, ?, '', ?, ?, ?, 0, ?, 'uploadthing', ?, ?)`
       );
+
+      for (const remoteFile of missingRemoteFiles) {
+        const slugHint = parseBucketSlugFromCustomId(remoteFile.customId || '', assetPrefix);
+        const bucket = resolveOrCreateBucketForSlug(slugHint);
+        const displayName = sanitizeFileName(remoteFile.name);
+        const storageKey = [userId, bucket.slug, displayName].join('/');
+        const cdnUrl = UT_APP_ID
+          ? `https://${UT_APP_ID}.ufs.sh/f/${encodeURIComponent(remoteFile.key)}`
+          : urlMap.get(remoteFile.key) || `https://utfs.io/f/${encodeURIComponent(remoteFile.key)}`;
+
+        insertStmt.run(
+          crypto.randomUUID(),
+          userId,
+          bucket.id,
+          displayName,
+          storageKey,
+          inferMimeType(displayName),
+          Number(remoteFile.size || 0),
+          cdnUrl,
+          remoteFile.key,
+          remoteFile.uploadedAt
+            ? new Date(remoteFile.uploadedAt).toISOString()
+            : new Date().toISOString()
+        );
+      }
+    } catch {
+      // Non-fatal cold-start sync
+    } finally {
+      inFlightUserSyncs.delete(userId);
     }
-  } catch {
-    // Non-fatal cold-start sync
-  }
+  })();
+
+  inFlightUserSyncs.set(userId, syncTask);
+  await syncTask;
 }
 
 function verifyMutationOrigin(req: Request): boolean {
@@ -1286,7 +2066,12 @@ function setPublicCorsHeaders(res: Response): void {
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 }
 
-export async function createApp(): Promise<Express> {
+export async function createApp(options?: { utapiOverride?: typeof utapi }): Promise<Express> {
+  if (options && 'utapiOverride' in options) {
+    activeUtApi = options.utapiOverride ?? null;
+  } else {
+    activeUtApi = utapi;
+  }
   const app = express();
   app.set('trust proxy', true);
 
@@ -1391,6 +2176,8 @@ export async function createApp(): Promise<Express> {
         return;
       }
 
+      await syncAuthUsersVault();
+
       const existing = db
         .prepare('SELECT id FROM app_users WHERE email = ?')
         .get(email) as unknown as { id: string } | undefined;
@@ -1456,6 +2243,10 @@ export async function createApp(): Promise<Express> {
         ).run(userId, email, fullName, passwordHash, createdAt);
       } catch {
         // Best-effort local cache
+      }
+
+      if (!isSupabaseConfigured) {
+        await saveAuthUsersVault();
       }
 
       const authedUser: AuthenticatedUser = {
@@ -1529,6 +2320,7 @@ export async function createApp(): Promise<Express> {
       }
 
       if (!matchedUser) {
+        await syncAuthUsersVault();
         const localUser = db
           .prepare('SELECT * FROM app_users WHERE email = ?')
           .get(email) as unknown as DbUserRow | undefined;
@@ -1806,6 +2598,10 @@ export async function createApp(): Promise<Express> {
         new Date().toISOString()
       );
 
+      if (!isSupabaseConfigured) {
+        await saveAuthUsersVault();
+      }
+
       res.json({ message: 'Password updated successfully.' });
     } catch (err) {
       console.error('Change password error:', err);
@@ -1860,9 +2656,10 @@ export async function createApp(): Promise<Express> {
     }
   });
 
-  app.post('/api/buckets', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/buckets', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
+      await syncUserUploadThingAssets(userId);
       const rawName = String(req.body?.name || '').trim();
       if (!rawName || rawName.length < 2) {
         res.status(400).json({ error: 'Enter a storage name (at least 2 characters).' });
@@ -1886,6 +2683,9 @@ export async function createApp(): Promise<Express> {
       db.prepare(
         'INSERT INTO user_buckets (id, user_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)'
       ).run(id, userId, name, slug, createdAt);
+      clearUserTombstone(userId, 'bucket', id);
+
+      await saveUserVaultManifest(userId);
 
       res.status(201).json({
         bucket: {
@@ -1909,9 +2709,16 @@ export async function createApp(): Promise<Express> {
       const userId = req.user!.id;
       const bucketId = String(req.params.id || '');
 
-      const bucket = db
+      let bucket = db
         .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
         .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+
+      if (!bucket) {
+        await syncUserUploadThingAssets(userId, true);
+        bucket = db
+          .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
+          .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+      }
 
       if (!bucket) {
         res.status(404).json({ error: 'Storage bucket not found.' });
@@ -1934,6 +2741,7 @@ export async function createApp(): Promise<Express> {
         if (!f.is_folder) {
           if (f.storage_backend === 'uploadthing' && f.ut_file_key) {
             utKeysToDelete.push(f.ut_file_key);
+            recordUserTombstone(userId, 'file', f.ut_file_key);
           } else {
             const diskPath = resolveSafeDiskPath(UPLOADS_DIR, ...f.storage_key.split('/'));
             await fs.promises.unlink(diskPath).catch(() => undefined);
@@ -1947,8 +2755,11 @@ export async function createApp(): Promise<Express> {
       const bucketDiskDir = resolveSafeDiskPath(UPLOADS_DIR, userId, bucket.slug);
       await fs.promises.rm(bucketDiskDir, { recursive: true, force: true }).catch(() => undefined);
 
+      recordUserTombstone(userId, 'bucket', bucketId);
       db.prepare('DELETE FROM user_files WHERE user_id = ? AND bucket_id = ?').run(userId, bucketId);
       db.prepare('DELETE FROM user_buckets WHERE id = ? AND user_id = ?').run(bucketId, userId);
+
+      await saveUserVaultManifest(userId);
 
       res.status(204).end();
     } catch (err) {
@@ -2028,17 +2839,35 @@ export async function createApp(): Promise<Express> {
     }
   });
 
-  app.post('/api/folders', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/folders', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
       const bucketId = String(req.body?.bucketId || '').trim();
+      const bucketNameHint = String(req.body?.bucketName || '').trim();
+      const bucketSlugHint = String(req.body?.bucketSlug || '').trim();
       const rawName = String(req.body?.name || '');
       const folderName = sanitizeFileName(rawName).replace(/\//g, '');
       const parentFolder = sanitizeFolderPath(String(req.body?.folderPath || ''));
 
-      const bucket = db
+      let bucket = db
         .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
         .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+
+      if (!bucket) {
+        await syncUserUploadThingAssets(userId, true);
+        bucket = db
+          .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
+          .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+      }
+
+      if (!bucket && (bucketNameHint || bucketSlugHint)) {
+        const ensured = ensureUserBucketForRequest(userId, bucketId, bucketNameHint, bucketSlugHint);
+        if (ensured) {
+          bucket = db
+            .prepare('SELECT * FROM user_buckets WHERE id = ? AND user_id = ?')
+            .get(bucketId, userId) as unknown as DbBucketRow | undefined;
+        }
+      }
 
       if (!bucket) {
         res.status(404).json({ error: 'Storage bucket not found.' });
@@ -2071,6 +2900,8 @@ export async function createApp(): Promise<Express> {
           (id, user_id, bucket_id, file_name, folder_path, storage_key, mime_type, size_bytes, is_folder, public_url, storage_backend, created_at)
          VALUES (?, ?, ?, ?, ?, ?, 'inode/directory', 0, 1, '', 'disk', ?)`
       ).run(id, userId, bucketId, folderName, parentFolder, folderKey, createdAt);
+
+      await saveUserVaultManifest(userId);
 
       const created = db
         .prepare('SELECT * FROM user_files WHERE id = ?')
@@ -2177,6 +3008,30 @@ export async function createApp(): Promise<Express> {
         return;
       }
 
+      // Idempotent completion: if client retried /complete after transient network drop, ensure placement & return existing record
+      const existingByUtKey = db
+        .prepare('SELECT * FROM user_files WHERE user_id = ? AND ut_file_key = ?')
+        .get(userId, fileKey) as unknown as DbFileRow | undefined;
+
+      if (existingByUtKey) {
+        if (existingByUtKey.bucket_id !== bucketId || existingByUtKey.folder_path !== folderPath) {
+          db.prepare(
+            'UPDATE user_files SET bucket_id = ?, folder_path = ? WHERE id = ? AND user_id = ?'
+          ).run(bucketId, folderPath, existingByUtKey.id, userId);
+          await saveUserVaultManifest(userId);
+          const refreshed = db
+            .prepare('SELECT * FROM user_files WHERE id = ?')
+            .get(existingByUtKey.id) as unknown as DbFileRow;
+          res.status(200).json({ file: serializeFileRow(req, refreshed) });
+          return;
+        }
+        res.status(200).json({ file: serializeFileRow(req, existingByUtKey) });
+        return;
+      }
+
+      clearUserTombstone(userId, 'file', fileKey);
+      clearUserTombstone(userId, 'bucket', bucketId);
+
       const safeName = resolveUniqueFileName(userId, bucketId, folderPath, rawName);
       const mimeType = inferMimeType(safeName, clientMime);
       const storageKey = [userId, bucket.slug, folderPath, safeName].filter(Boolean).join('/');
@@ -2200,6 +3055,8 @@ export async function createApp(): Promise<Express> {
         fileKey,
         createdAt
       );
+
+      await saveUserVaultManifest(userId);
 
       const created = db
         .prepare('SELECT * FROM user_files WHERE id = ?')
@@ -2623,9 +3480,16 @@ export async function createApp(): Promise<Express> {
       const userId = req.user!.id;
       const fileId = String(req.params.id || '');
 
-      const target = db
+      let target = db
         .prepare('SELECT * FROM user_files WHERE id = ? AND user_id = ?')
         .get(fileId, userId) as unknown as DbFileRow | undefined;
+
+      if (!target) {
+        await syncUserUploadThingAssets(userId, true);
+        target = db
+          .prepare('SELECT * FROM user_files WHERE id = ? AND user_id = ?')
+          .get(fileId, userId) as unknown as DbFileRow | undefined;
+      }
 
       if (!target) {
         res.status(404).json({ error: 'File not found.' });
@@ -2649,6 +3513,7 @@ export async function createApp(): Promise<Express> {
           if (!child.is_folder) {
             if (child.storage_backend === 'uploadthing' && child.ut_file_key) {
               utKeysToDelete.push(child.ut_file_key);
+              recordUserTombstone(userId, 'file', child.ut_file_key);
             } else {
               const childDisk = resolveSafeDiskPath(UPLOADS_DIR, ...child.storage_key.split('/'));
               await fs.promises.unlink(childDisk).catch(() => undefined);
@@ -2664,6 +3529,7 @@ export async function createApp(): Promise<Express> {
         await fs.promises.rm(diskFolder, { recursive: true, force: true }).catch(() => undefined);
       } else {
         if (target.storage_backend === 'uploadthing' && target.ut_file_key) {
+          recordUserTombstone(userId, 'file', target.ut_file_key);
           await deleteUploadThingFiles(target.ut_file_key);
         } else {
           const fileDisk = resolveSafeDiskPath(UPLOADS_DIR, ...target.storage_key.split('/'));
@@ -2672,6 +3538,7 @@ export async function createApp(): Promise<Express> {
       }
 
       db.prepare('DELETE FROM user_files WHERE id = ? AND user_id = ?').run(fileId, userId);
+      await saveUserVaultManifest(userId);
       res.status(204).end();
     } catch (err) {
       console.error('Delete file error:', err);
@@ -2871,7 +3738,8 @@ export async function createApp(): Promise<Express> {
 
   if (!IS_VERCEL) {
     if (process.env.NODE_ENV !== 'production') {
-      const { createServer: createViteServer } = await import('vite');
+      const vitePkg = 'vite';
+      const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
       const vite = await createViteServer({
         server: { middlewareMode: true },
         appType: 'spa',

@@ -1,10 +1,11 @@
-import { CheckCircle2, FileUp, X, AlertCircle } from 'lucide-react';
+import { CheckCircle2, FileUp, RotateCcw, X, AlertCircle } from 'lucide-react';
 import type { UploadTask } from '../types';
 import { formatBytes, formatEta, formatSpeed } from '../lib/formatters';
 
 interface UploadQueueDrawerProps {
   tasks: UploadTask[];
   onCancel: (taskId: string) => void;
+  onRetry?: (taskId: string) => void;
   onDismiss: (taskId: string) => void;
   onClearCompleted: () => void;
 }
@@ -12,6 +13,7 @@ interface UploadQueueDrawerProps {
 export function UploadQueueDrawer({
   tasks,
   onCancel,
+  onRetry,
   onDismiss,
   onClearCompleted,
 }: UploadQueueDrawerProps) {
@@ -93,14 +95,28 @@ export function UploadQueueDrawer({
                     <X className="h-3.5 w-3.5" />
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => onDismiss(task.id)}
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                    aria-label={`Dismiss ${task.fileName}`}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {task.status === 'error' && (task.retry || onRetry) && (
+                      <button
+                        type="button"
+                        onClick={() => (task.retry ? task.retry() : onRetry?.(task.id))}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                        title="Retry upload"
+                        aria-label={`Retry upload for ${task.fileName}`}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Retry</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onDismiss(task.id)}
+                      className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                      aria-label={`Dismiss ${task.fileName}`}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
 

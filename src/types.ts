@@ -58,4 +58,5 @@ export interface UploadTask {
   status: UploadStatus;
   error?: string;
   abort?: () => void;
+  retry?: () => void;
 }

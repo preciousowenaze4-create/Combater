@@ -454,6 +454,7 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                   uploadedBytes: file.size,
                   progressPct: 100,
                   status: 'completed',
+                  retry: undefined,
                 }
               : t
           )
@@ -478,6 +479,10 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
                     ...t,
                     status: 'error',
                     error: err instanceof Error ? err.message : 'Upload failed.',
+                    retry: () => {
+                      setUploadTasks((curr) => curr.filter((item) => item.id !== taskId));
+                      startUploadForFiles([file]);
+                    },
                   }
                 : t
             )
@@ -486,7 +491,9 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
       }
     };
 
-    const workerCount = Math.min(3, queuedItems.length);
+    // Keep full uplink bandwidth dedicated to large files so mobile/slow networks finish fast without dropping
+    const hasLargeFile = queuedItems.some((item) => item.file.size > 15 * 1024 * 1024);
+    const workerCount = hasLargeFile ? 1 : Math.min(2, queuedItems.length);
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         while (nextIndex < queuedItems.length) {
@@ -528,6 +535,8 @@ export function Dashboard({ user, authToken, config, onLoggedOut }: DashboardPro
         headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           bucketId: activeBucket.id,
+          bucketName: activeBucket.name,
+          bucketSlug: activeBucket.slug,
           name: trimmed,
           folderPath: currentFolder,
         }),
